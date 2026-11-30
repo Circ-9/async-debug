@@ -142,6 +142,12 @@ export class AsyncInspectorPanel {
         }
     }
 
+    // [ardb-refresh-snapshot-method] Public entry so the command palette can ask
+    // the panel to re-pull a snapshot (the toolbar button was removed in v2).
+    public async refreshSnapshot(): Promise<void> {
+        await this.handleSnapshot();
+    }
+
     private async handleSnapshot(): Promise<void> {
         if (!this._debugSession) {
             console.warn('[AsyncInspector] handleSnapshot: no debug session');
@@ -450,7 +456,6 @@ export class AsyncInspectorPanel {
                     <div class="toolbar">
                         <button id="resetBtn" class="btn">Reset</button>
                         <button id="genWhitelistBtn" class="btn">Gen Whitelist</button>
-                        <button id="snapshotBtn" class="btn">Snapshot</button>
                     </div>
                     <div class="main-content">
                         <div class="tree-panel">
@@ -460,7 +465,7 @@ export class AsyncInspectorPanel {
                         <div class="side-panel">
                             <div class="trace-root-section">
                                 <h3>Trace Root</h3>
-                                <div id="traceRootDisplay" class="trace-root-display">No trace root set. Use "Trace" button in whitelist to set.</div>
+                                <div id="traceRootDisplay" class="trace-root-display">Optional. Coroutines are traced automatically; setting a root only narrows the view.</div>
                             </div>
                             <div class="whitelist-section">
                                 <h3>Whitelist</h3>

@@ -1191,18 +1191,28 @@ export class GDBDebugSession extends DebugSession {
     }
 
     private async handleArdReset(response: DebugProtocol.Response): Promise<void> {
-        if (!this.miDebugger) { response.body = {}; this.sendResponse(response); return; }
-        await this.miDebugger.sendCliCommand('ardb-reset');
+        // [ardb-fix-reset] GDB-side state can only be cleared while a session is
+        // live, but the on-disk artifacts must be removed either way -- otherwise
+        // pressing Reset after the program exits looks like a no-op, and the next
+        // "Gen Whitelist" re-materialises the cached crate list.
+        if (this.miDebugger) {
+            try {
+                await this.miDebugger.sendCliCommand('ardb-reset');
+            } catch (e) {
+                console.warn('[ardb] ardb-reset failed:', e);
+            }
+        }
         // Python 侧的 saved state 已被 ardb-reset 清空，TS 侧的白名单瘦身
         // 状态（已初始化组、dirty）必须同步清空，否则下次切换会错误跳过重建。
         this.whitelistInitializedGroups.clear();
         this.whitelistDirty = false;
         // Clean up debug artifacts produced during the session:
-        // trace logs, snapshot, whitelist files. They are regenerated lazily
-        // by the GDB Python side / whitelist commands on next use.
+        // trace logs, snapshot, whitelist files, and the whitelist cache
+        // directory (otherwise the next whitelist build is served from cache).
         const artifactFiles = [
             'ardb.log',
             'ardb_diag.log',
+            'ardb_ts_diag.log',
             'ardb_snapshot.json',
             'poll_functions.txt',
             'poll_functions_grouped.json',
@@ -1216,6 +1226,14 @@ export class GDBDebugSession extends DebugSession {
             } catch (e) {
                 console.warn(`[ardb] failed to remove artifact ${p}:`, e);
             }
+        }
+        try {
+            const cacheDir = path.join(this.tempDir, 'whitelist_cache');
+            if (fs.existsSync(cacheDir)) {
+                fs.rmSync(cacheDir, { recursive: true, force: true });
+            }
+        } catch (e) {
+            console.warn('[ardb] failed to remove whitelist_cache:', e);
         }
         response.body = {};
         this.sendResponse(response);

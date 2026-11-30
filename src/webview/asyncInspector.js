@@ -1,3 +1,4 @@
+// [ardb-ui-v2] front-end changes applied
 (function() {
     const vscode = acquireVsCodeApi();
     let treeData = window.treeData || [];
@@ -35,9 +36,9 @@
             vscode.postMessage({ command: 'genWhitelist' });
         });
 
-        document.getElementById('snapshotBtn').addEventListener('click', () => {
-            vscode.postMessage({ command: 'snapshot' });
-        });
+        // [ardb-ui-v2] Snapshot button removed: snapshots refresh automatically on
+        // every debug stop. Manual refresh stays available via the command palette
+        // ("ARD: Refresh Snapshot").
     }
 
     // -----------------------------------------------------------------------
@@ -96,10 +97,25 @@
 
         const meta = document.createElement('div');
         meta.className = 'node-meta';
+        // [ardb-ui-v2] Current core only (never a cross-snapshot collected set:
+        // a snapshot only contains the selected thread, so a set would be partial).
+        const coreTag = (node.thread_id !== undefined && node.thread_id !== null)
+            ? ` | #${node.thread_id}` : '';
         if (node.type === 'async') {
-            meta.textContent = `CID: ${node.cid} | Poll: ${node.poll} | State: ${node.state}`;
+            meta.textContent = `CID: ${node.cid} | Poll: ${node.poll} | State: ${node.state}${coreTag}`;
         } else {
-            meta.textContent = `Addr: ${node.addr}`;
+            meta.textContent = `Addr: ${node.addr}${coreTag}`;
+        }
+        // [ardb-ui-v2] Source location stays as text info; no click-to-jump
+        // (for async nodes info-line yields the function's definition line, not
+        // the current execution line, so jumping there has little value).
+        if (node.file) {
+            const fileLine = node.line ? `${node.file}:${node.line}` : node.file;
+            const loc = document.createElement('div');
+            loc.className = 'node-meta node-loc';
+            loc.textContent = fileLine;
+            loc.style.opacity = '0.75';
+            info.appendChild(loc);
         }
 
         info.appendChild(func);
@@ -110,6 +126,8 @@
         div.appendChild(content);
 
         // Add click handler
+        // [ardb-ui-v2] Selecting a node only highlights it; it no longer triggers a
+        // source jump (see the note above about async info-line semantics).
         div.addEventListener('click', (e) => {
             e.stopPropagation();
             selectNode(node.cid);
@@ -118,9 +136,6 @@
                 cid: node.cid,
                 func: node.func,
                 addr: node.addr,
-                file: node.file,
-                fullname: node.fullname,
-                line: node.line
             });
         });
 
@@ -155,7 +170,7 @@
         if (!display) return;
 
         if (traceRoots.length === 0) {
-            display.textContent = 'No trace root set. Use "Trace" button in whitelist to set.';
+            display.textContent = 'Optional. Coroutines are traced automatically; setting a root only narrows the view.';
             return;
         }
 

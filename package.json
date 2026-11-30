@@ -191,6 +191,10 @@
       {
         "command": "ardb.removeAllCliBreakpoints",
         "title": "ARD: Remove All Breakpoints"
+      },
+      {
+        "command": "ardb.refreshSnapshot",
+        "title": "ARD: Refresh Snapshot"
       }
     ],
     "menus": {

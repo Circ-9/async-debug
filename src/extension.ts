@@ -60,6 +60,18 @@ export function activate(context: vscode.ExtensionContext) {
     });
 
     // Register command to trace function from editor
+    // [ardb-refresh-snapshot-cmd] Manual escape hatch for snapshots. The toolbar
+    // button was removed because snapshots refresh automatically on every stop;
+    // this stays for the stops that are consumed silently (border single-stepping).
+    const refreshSnapshotCommand = vscode.commands.registerCommand('ardb.refreshSnapshot', async () => {
+        if (!inspectorPanel) {
+            inspectorPanel = AsyncInspectorPanel.createOrShow(context.extensionUri);
+        } else {
+            inspectorPanel.reveal();
+        }
+        await inspectorPanel.refreshSnapshot();
+    });
+
     const traceFunctionCommand = vscode.commands.registerCommand('ardb.traceFunction', async () => {
         const editor = vscode.window.activeTextEditor;
         if (!editor) {
@@ -185,6 +197,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     context.subscriptions.push(
         openInspectorCommand,
+        refreshSnapshotCommand,
         traceFunctionCommand,
         setBorderBreakpointsCmd,
         setHookBreakpointsCmd,

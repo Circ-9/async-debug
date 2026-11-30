@@ -152,11 +152,116 @@ _CO_NEXT_ID = 1
 _CO_BY_KEY = {}        # (poll_sym, this_ptr) -> coro_id
 _CO_META = {}          # coro_id -> (poll_sym, this_ptr)
 _CO_POLL_SEQ = {}      # coro_id -> poll_count
+_task_ptr_by_cid = {}  # [ardb-task-identity] coro_id -> TaskInner*
 _TLS_STACK = {}        # thread_num -> [coro_id, ...]
 
 def _thread_id() -> int:
     t = gdb.selected_thread()
     return t.num if t is not None else 0
+
+# ---------------------------------------------------------------------------
+# [ardb-task-identity] Task-based coroutine identity.
+#
+# Historically the coroutine environment pointer was taken from the first
+# argument of the poll function, which only holds for plain `fn poll(self: Pin<&mut Self>)`
+# shapes. Kernel coroutines, trait-object layers and Pin wrappers all break that
+# assumption, which is why a hand-picked Trace Root could silently produce a
+# wrong chain.
+#
+# The kernel already knows the answer: every hart keeps a per-CPU "current task"
+# pointer, and that task owns the future. On RISC-V the per-CPU base lives in gp,
+# and the current-task slot sits at a fixed offset inside .percpu.
+# ---------------------------------------------------------------------------
+
+# Offset of __PERCPU_CURRENT_TASK_PTR inside the .percpu section (RISC-V).
+_PERCpu_CURRENT_TASK_OFFSET = 0x20
+# Field offsets inside taskctx::task::TaskInner (from DWARF; see docs).
+_TASK_FUT_OFFSET = 32
+_TASK_NAME_OFFSET = 136
+_TASK_PTT_OFFSET = 256
+
+# task_ptr -> {"name": str, "ptt": int}  (best-effort metadata)
+_TASK_META = {}
+
+
+def _percpu_current_task_ptr():
+    """Read this hart's current TaskInner* via gp + offset. Returns 0 on failure."""
+    try:
+        gp = _reg_u64("gp")
+        if not gp:
+            return 0
+        return int(gdb.parse_and_eval(f"*(unsigned long*)({gp + _PERCpu_CURRENT_TASK_OFFSET:#x})"))
+    except Exception:
+        return 0
+
+
+def _task_fut_ptr(task_ptr: int) -> int:
+    """Read TaskInner.fut's data pointer (the coroutine environment)."""
+    if not task_ptr:
+        return 0
+    try:
+        return int(gdb.parse_and_eval(f"*(unsigned long*)({task_ptr + _TASK_FUT_OFFSET:#x})"))
+    except Exception:
+        return 0
+
+
+def _task_meta_for(task_ptr: int) -> dict:
+    """Best-effort (name, page_table_token) for a task; cached per task_ptr."""
+    if not task_ptr:
+        return {}
+    hit = _TASK_META.get(task_ptr)
+    if hit is not None:
+        return hit
+    meta = {}
+    try:
+        ptt = int(gdb.parse_and_eval(f"*(unsigned long*)({task_ptr + _TASK_PTT_OFFSET:#x})"))
+        meta["ptt"] = ptt
+    except Exception:
+        pass
+    try:
+        # Rust String: { ptr, cap, len }; short strings are inlined (cap == 0)
+        base = task_ptr + _TASK_NAME_OFFSET
+        raw_ptr = int(gdb.parse_and_eval(f"*(unsigned long*)({base:#x})"))
+        cap = int(gdb.parse_and_eval(f"*(unsigned long*)({base + 8:#x})"))
+        ln = int(gdb.parse_and_eval(f"*(unsigned long*)({base + 16:#x})"))
+        if 0 < ln < 128:
+            src = base if cap == 0 else raw_ptr
+            data = gdb.selected_inferior().read_memory(src, ln).tobytes()
+            meta["name"] = data.decode("utf-8", "replace")
+    except Exception:
+        pass
+    _TASK_META[task_ptr] = meta
+    return meta
+
+
+def _coro_env_ptr_from_task():
+    """Coroutine env pointer from the kernel's current task (0 if unavailable)."""
+    task_ptr = _percpu_current_task_ptr()
+    if not task_ptr:
+        return 0
+    return _task_fut_ptr(task_ptr)
+
+
+def _node_space(poll_sym: str) -> str:
+    """'kernel' / 'user' / 'unknown'.
+
+    Decided on this side because only the tracer knows which object file the poll
+    symbol belongs to. Falls back to 'unknown' when the address cannot be
+    resolved, so a rendering bug can never invent a space.
+    """
+    addr = None
+    for resolver in (_try_addr_by_lookup_global_symbol, _try_addr_by_info_address):
+        try:
+            a = resolver(poll_sym)
+            if a:
+                addr = int(a)
+                break
+        except Exception:
+            continue
+    if not addr:
+        return "unknown"
+    return "kernel" if _in_addr_ranges(addr, _KERNEL_RANGES) else "user"
+
 
 def _get_or_make_coro_id(poll_sym: str, this_ptr: int):
     """
@@ -1269,7 +1374,19 @@ class PollEntryBP(gdb.Breakpoint):
         depth = -1
 
         if poll_sym and this_ptr and _is_async_symbol(poll_sym):
+            # [ardb-task-identity-stop] Prefer the kernel's own view of the current
+            # coroutine over the first-argument convention: the latter is wrong for
+            # kernel coroutines, trait objects and Pin wrappers, which is precisely
+            # why a hand-picked Trace Root could yield a broken chain.
+            _task_ptr = _percpu_current_task_ptr()
+            if _task_ptr:
+                _env = _task_fut_ptr(_task_ptr)
+                if _env:
+                    this_ptr = _env
             cid, is_new = _get_or_make_coro_id(poll_sym, this_ptr)
+            if _task_ptr:
+                _task_ptr_by_cid[cid] = _task_ptr
+                _task_meta_for(_task_ptr)      # populate name/ptt cache
             depth = _push_coro(cid)
             # gdb.FinishBreakpoint is broken on RISC-V (GDB 15): the C-level
             # bpfinishpy_pre_stop_hook may crash with an assertion failure even
@@ -1626,7 +1743,7 @@ class ARDGetSnapshotCommand(gdb.Command):
             except Exception:
                 pass
 
-            snapshot["path"].append({
+            node = {
                 "type": node_type,
                 "cid": cid,
                 "func": poll_sym,
@@ -1635,8 +1752,19 @@ class ARDGetSnapshotCommand(gdb.Command):
                 "state": state_val,
                 "file": async_file,
                 "fullname": async_fullname,
-                "line": async_line
-            })
+                "line": async_line,
+            }
+            # [ardb-task-identity] space is decided here: only this side knows
+            # which object file the poll symbol belongs to.
+            node["space"] = _node_space(poll_sym)
+            node["thread_id"] = tid
+            _tm = _TASK_META.get(_task_ptr_by_cid.get(cid, 0), {})
+            if _tm.get("name"):
+                node["task_name"] = _tm["name"]
+            _ctp = _task_ptr_by_cid.get(cid, 0)
+            if _ctp:
+                node["task_ptr"] = hex(_ctp)
+            snapshot["path"].append(node)
             
         # 2. Extract the physical stack tail (frames above the top traced function).
         #    When the shadow stack is EMPTY (e.g. stopped in sync code, or before
@@ -1800,6 +1928,12 @@ class ARDGetSnapshotCommand(gdb.Command):
         # Also write to file if ASYNC_RUST_DEBUGGER_TEMP_DIR is set (for DA integration)
         temp_dir = os.environ.get("ASYNC_RUST_DEBUGGER_TEMP_DIR")
         if temp_dir:
+            # [ardb-ai-export] keep the AI-facing buffer in sync with the
+            # last-written snapshot
+            try:
+                _export_record(snapshot)
+            except Exception:
+                pass
             snapshot_path = os.path.join(os.getcwd(), temp_dir, "ardb_snapshot.json")
             try:
                 with open(snapshot_path, "w", encoding="utf-8") as f:
@@ -2265,6 +2399,78 @@ class ARDSetMemoryRangesCommand(gdb.Command):
             gdb.write(f"[ARD] failed to parse memory ranges: {e}\n")
 
 
+# ---------------------------------------------------------------------------
+# [ardb-ai-export] Structured export for downstream consumers (AI agents).
+#
+# The panel is a view for humans; this is the data for machines. Both read the
+# same snapshots, so they cannot disagree.
+# ---------------------------------------------------------------------------
+
+_EXPORT_SNAPSHOTS = []          # rolling list, capped by _EXPORT_MAX
+_EXPORT_MAX = 500
+_EXPORT_SEQ = 0
+_SCHEMA_VERSION = 1
+
+
+def _export_record(snapshot: dict) -> None:
+    """Record one snapshot in the export buffer (called on every snapshot)."""
+    global _EXPORT_SEQ
+    _EXPORT_SEQ += 1
+    try:
+        _EXPORT_SNAPSHOTS.append({
+            "seq": _EXPORT_SEQ,
+            "thread_id": snapshot.get("thread_id"),
+            "path": snapshot.get("path", []),
+        })
+        while len(_EXPORT_SNAPSHOTS) > _EXPORT_MAX:
+            _EXPORT_SNAPSHOTS.pop(0)
+    except Exception:
+        pass
+
+
+def _export_payload() -> dict:
+    programs = set()
+    for snap in _EXPORT_SNAPSHOTS:
+        for node in snap.get("path", []):
+            if node.get("space") == "user" and node.get("file"):
+                pass
+    try:
+        progs = sorted(_PROGRAM_STATES.keys())
+    except Exception:
+        progs = []
+    return {
+        "schema_version": _SCHEMA_VERSION,
+        "programs": progs,
+        "snapshot_count": len(_EXPORT_SNAPSHOTS),
+        "snapshots": _EXPORT_SNAPSHOTS,
+    }
+
+
+class ARDExportSnapshotCommand(gdb.Command):
+    """Write the recorded snapshots as AI-readable JSON.
+
+    Usage: ardb-export-snapshot [path]
+    Default path: <temp>/ardb_export.json
+    """
+
+    def __init__(self):
+        super().__init__("ardb-export-snapshot", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        target = arg.strip()
+        if not target:
+            temp_dir = os.environ.get("ASYNC_RUST_DEBUGGER_TEMP_DIR") or "temp"
+            target = os.path.join(os.getcwd(), temp_dir, "ardb_export.json")
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w", encoding="utf-8") as fp:
+                json.dump(_export_payload(), fp, ensure_ascii=False, indent=2)
+            gdb.write("[ARD] exported %d snapshots -> %s\n"
+                      % (len(_EXPORT_SNAPSHOTS), target))
+        except Exception as e:
+            gdb.write("[ARD] export failed: %s\n" % e)
+
+
 class ARDGetVcpuProgramsCommand(gdb.Command):
     """扫描各 GDB 线程（vCPU）的当前程序，输出 {"1": "hello_world", "2": "kernel"}。
     Usage: ardb-get-vcpu-programs"""
@@ -2368,6 +2574,7 @@ def install():
     ARDSetCurrentProgramCommand()
     ARDSetMemoryRangesCommand()
     ARDGetVcpuProgramsCommand()
+    ARDExportSnapshotCommand()   # [ardb-ai-export]
     ARDDiagCommand()
 
     if not _EVENTS_INSTALLED:
@@ -2381,4 +2588,4 @@ def install():
             pass
         _EVENTS_INSTALLED = True
 
-    gdb.write("[ARD] installed. Commands: ardb-gen-whitelist, ardb-load-whitelist, ardb-trace, ardb-get-snapshot, ardb-reset, ardb-get-whitelist-grouped, ardb-update-whitelist, ardb-infer-trace-root\n")
+    gdb.write("[ARD] installed. Commands: ardb-gen-whitelist, ardb-load-whitelist, ardb-trace, ardb-get-snapshot, ardb-reset, ardb-get-whitelist-grouped, ardb-update-whitelist, ardb-infer-trace-root, ardb-export-snapshot\n")
