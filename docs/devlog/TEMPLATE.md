@@ -1,12 +1,12 @@
 ---
-week: 2026-W00
+week: W00
 date: 2026-01-01 ~ 2026-01-07
 tags: [os-debugger, async-tracer]
 summary: 一句话概括本周核心成果。
 status: solved/investigating/blocked/ongoing
 ---
 
-## 2026-W00
+## W00
 
 #### 本周目标
 
