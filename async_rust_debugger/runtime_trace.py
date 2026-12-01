@@ -318,6 +318,29 @@ def _walk_btree(root: int, out: list, depth: int = 0) -> None:
 _PID2PC_ADDR_CACHE: list = []   # [ardb-pid-lookup-elf] 单元素缓存
 
 
+_OFF_EXEC_MAIN_TASK = 232   # Arc<Task> -> TaskInner
+
+
+def _executor_task_name(ex_addr: int) -> str:
+    """从 Executor 读程序名（[ardb-proc-name-match]）。
+
+    实测：Executor +168 处指向名字字符串（形如 "/pipetest"）。
+    main_task(+232) 此刻通常为空，所以不再走那条路。
+    """
+    try:
+        name_ptr = _u64_or_none(ex_addr + _OFF_TASK_NAME_BYTES)
+        if not name_ptr or (name_ptr >> 48) != 0xffff:
+            return ""
+        inf = gdb.selected_inferior()
+        raw = bytes(inf.read_memory(name_ptr, 64))
+        nm = raw.split(b"\x00")[0].decode("utf-8", "ignore").strip().lstrip("/")
+        if nm and not _looks_like_kernel_task(nm):
+            return nm
+        return ""
+    except Exception:
+        return ""
+
+
 def _pid2pc_addr_from_nm() -> int | None:
     """从内核 ELF 的 nm 输出里取 PID2PC 的绝对地址（缓存）。"""
     if _PID2PC_ADDR_CACHE:
@@ -434,24 +457,62 @@ def _refresh_active_pid_in_kernel() -> int:
     except Exception:
         return 0
     _DIAG_LOG(f'[DIAG] refresh: base={hex(root_mutex)} owner={hex(btree_owner)} pairs={len(pairs)}')
+    # [ardb-proc-name-match] 收集所有进程的 (pid, 名字)。
+    # is_zombie 读到的值不稳定（可能是垃圾），只在其明显是 0/1 时才用来过滤。
+    alive: list = []          # [(pid, name)]
     for _key, arc in pairs:
         ex = arc + _OFF_ARC_DATA
         pid = _u64_or_none(ex + _OFF_EXEC_PID)
+        if not pid or pid == 0:
+            continue
         zombie = _u64_or_none(ex + _OFF_EXEC_ZOMBIE)
-        if pid and pid != 0 and zombie == 0:
-            _ACTIVE_PID[0] = int(pid)
-            # [ardb-task-name] 把当前任务名和这个 pid 配对记录
-            nm = _read_current_task_name()
-            if nm:
-                _PENDING_TASK_NAME[0] = nm
-                # 已有名字且不是占位符时不覆盖（防止内核任务名冲掉真名）
-                prev = _PID_TO_NAME.get(int(pid), "")
-                if not prev or prev.startswith("进程 #"):
-                    _PID_TO_NAME[int(pid)] = nm
-                    _DIAG_LOG(f'[DIAG] refresh: paired pid={pid} name="{nm}"')
-            return int(pid)
-    _DIAG_LOG('[DIAG] refresh: no active pid found')
-    return 0
+        if zombie == 1:          # 明确的僵尸，跳过
+            continue
+        # 从 Executor 自身读名字（这是最可靠的来源）
+        nm = _executor_task_name(ex) or _PID_TO_NAME.get(int(pid), "")
+        if nm:
+            _PID_TO_NAME[int(pid)] = nm
+            _DIAG_LOG(f'[DIAG] proc-name-match: pid={pid} name="{nm}"')
+        alive.append((int(pid), nm))
+
+    if not alive:
+        _DIAG_LOG('[DIAG] refresh: no active pid found')
+        return 0
+
+    # 当前任务的 task 名（如果 gp 指向用户 task）作为最优先判据
+    cur_name = _read_current_task_name()
+
+    # 0) 唯一活跃进程 + 已知当前任务名 → 直接配对（单进程场景）
+    if len(alive) == 1 and cur_name:
+        pid0 = alive[0][0]
+        prev = _PID_TO_NAME.get(pid0, "")
+        if not prev or prev.startswith("进程 #"):
+            _PID_TO_NAME[pid0] = cur_name
+            _DIAG_LOG(f'[DIAG] multi-proc-v2: single alive pid={pid0} named "{cur_name}"')
+        _ACTIVE_PID[0] = pid0
+        return pid0
+
+    # 1) 当前任务名精确匹配
+    for pid, nm in alive:
+        if cur_name and nm == cur_name:
+            _ACTIVE_PID[0] = pid
+            return pid
+    # 2) _active_program 精确匹配
+    target = _active_program or _CURRENT_USER_PROGRAM
+    if target and target not in ("kernel", "unknown", "user"):
+        for pid, nm in alive:
+            if nm == target:
+                _ACTIVE_PID[0] = pid
+                return pid
+    # 3) 当前任务名只匹配到唯一进程
+    if cur_name:
+        hits = [pid for pid, nm in alive if nm == cur_name]
+        if len(hits) == 1:
+            _ACTIVE_PID[0] = hits[0]
+            return hits[0]
+    # 4) 回退：第一个活跃进程（单进程场景正确）
+    _ACTIVE_PID[0] = alive[0][0]
+    return alive[0][0]
 
 
 def _program_pid() -> int:
@@ -1909,6 +1970,13 @@ class ARDResetCommand(gdb.Command):
         _CO_BY_KEY.clear()
         _CO_META.clear()
         _CO_POLL_SEQ.clear()
+        # [ardb-reset-proc] 清掉进程归属相关状态，避免 Reset 后残留旧 pid/名字
+        _CO_PID.clear()
+        _PID_TO_NAME.clear()
+        _NAME_TO_PID.clear()
+        _ACTIVE_PID[0] = 0
+        _PENDING_TASK_NAME[0] = ""
+        _PID2PC_ADDR_CACHE.clear()
         global _CO_NEXT_ID
         _CO_NEXT_ID = 1
 
@@ -1996,10 +2064,45 @@ class ARDGetSnapshotCommand(gdb.Command):
             _top_pid = _current_pid()
         except Exception:
             _top_pid = 0
+        # [ardb-snapshot-pid-fallback] 兜底顺序：
+        #   1. _CO_PID 里已有记录（poll 时刻捕获，最可靠）
+        #   2. _ACTIVE_PID 缓存（内核态刷新过）
+        #   3. 此刻尝试刷新
+        if not _top_pid:
+            for _c in stack:
+                _p = _CO_PID.get(_c, 0)
+                if _p:
+                    _top_pid = _p
+                    break
+        if not _top_pid and _ACTIVE_PID[0]:
+            _top_pid = _ACTIVE_PID[0]
+        if not _top_pid:
+            try:
+                _top_pid = _refresh_active_pid_in_kernel()
+            except Exception:
+                _top_pid = 0
+
+        # [ardb-snapshot-name-fill] 名字兜底：
+        # _PID_TO_NAME 里可能记在别的 pid 上（进程表里同名项），
+        # 或还没读到；最后用调试器认为的当前程序名。
+        _top_name = _pid_name(_top_pid)
+        if (not _top_name or _top_name == "kernel") and _top_pid:
+            for _p, _n in list(_PID_TO_NAME.items()):
+                if _n and _p != 0:
+                    _PID_TO_NAME.setdefault(_top_pid, _n)
+                    break
+            _top_name = _pid_name(_top_pid)
+        if not _top_name or _top_name == "kernel":
+            _cand = _active_program or _CURRENT_USER_PROGRAM
+            if _cand and _cand not in ("kernel", "unknown", "user"):
+                _top_name = _cand
+                if _top_pid:
+                    _PID_TO_NAME[_top_pid] = _cand
+
         snapshot = {
             "thread_id": tid,
             "pid": _top_pid,
-            "process_name": _pid_name(_top_pid),
+            "process_name": _top_name,
             "path": []
         }
         
@@ -2043,6 +2146,8 @@ class ARDGetSnapshotCommand(gdb.Command):
                 # [ardb-proc-min] 进程归属，供前端按进程分组
                 "pid": _node_pid,
                 "process_name": _pid_name(_node_pid),
+                # [ardb-node-thread] 该节点所在的核/线程号
+                "thread_id": tid,
             })
             
         # 2. Extract the physical stack tail (frames above the top traced function).
@@ -2151,6 +2256,7 @@ class ARDGetSnapshotCommand(gdb.Command):
                                 "line": phys_line,
                                 "pid": _phys_pid,
                                 "process_name": _pid_name(_phys_pid),
+                                "thread_id": _thread_id(),
                                 "_this_ptr": this_ptr,
                                 "_fname": fname,
                             })
@@ -2178,6 +2284,7 @@ class ARDGetSnapshotCommand(gdb.Command):
                         "line": phys_line,
                         "pid": _phys_pid2,
                         "process_name": _pid_name(_phys_pid2),
+                        "thread_id": _thread_id(),
                     })
                 frame = frame.older()
 
