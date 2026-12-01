@@ -156,6 +156,9 @@ export class BreakpointGroups {
 	// Tracks symbol files already loaded into GDB via add-symbol-file.
 	// We never unload them so that breakpoints from all groups stay active simultaneously.
 	private loadedSymbolFiles: Set<string> = new Set();
+	// [ardb-switch-throttle] 组切换节流：避免系统调用往返触发的切换风暴。
+	private _lastSwitchAt = new Map<string, number>();
+	private static readonly SWITCH_THROTTLE_MS = 300;
 	// Stores user_to_kernel function-based borders so they can be injected into user groups
 	// that are created after the borders are registered (e.g. on first setBreakpoints call).
 	private pendingUserToKernelFuncBorders: Border[] = [];
@@ -190,6 +193,21 @@ export class BreakpointGroups {
 	// cache the old group's breakpoints, clear them from GDB, unload old symbol files,
 	// load new symbol files, and restore new group's breakpoints.
 	public updateCurrentBreakpointGroup(updateTo: string, continueAfterUpdate: boolean = false) {
+		// [ardb-switch-throttle] 同一组在窗口内重复切换时直接跳过。
+		// 状态没变（断点仍在、白名单仍在），重建只会把四连反复打断。
+		const now = Date.now();
+		const last = this._lastSwitchAt.get(updateTo) ?? 0;
+		if (now - last < BreakpointGroups.SWITCH_THROTTLE_MS) {
+			// [ardb-switch-throttle] 同一目标组在窗口内重复要求切换：跳过整条重建链。
+			// 断点与白名单状态都还在，重建只会把四连反复打断。
+			this.session.tsDiag?.(`[ts-diag] switch-throttle: skip "${updateTo}" (${now - last}ms since last)`);
+			if (continueAfterUpdate) {
+				this.session.miDebugger.continue();
+			}
+			return;
+		}
+		this._lastSwitchAt.set(updateTo, now);
+
 		let newIndex = -1;
 		for (let i = 0; i < this.groups.length; i++) {
 			if (this.groups[i].name === updateTo) {
@@ -265,12 +283,24 @@ export class BreakpointGroups {
 
 		// 2. Symbol files are resident: loaded once on first need, never removed.
 		//    （符号常驻——每文件仅首次需要时 addSymbolFile 一次，永不 remove。）
-		const newSymbolFiles: SymbolFileEntry[] = eval(this.session.breakpointGroupNameToDebugFilePaths)(newGroupName);
+		// [ardb-symbol-load] 解析失败要能被看见：此前 launch.json 的 eval 在扩展
+		// 进程内返回空时，四连和符号加载都会被静默跳过。
+		let newSymbolFiles: SymbolFileEntry[] = [];
+		try {
+			const resolved = eval(this.session.breakpointGroupNameToDebugFilePaths)(newGroupName);
+			newSymbolFiles = Array.isArray(resolved) ? resolved : [];
+		} catch (e: any) {
+			this.session.showInformationMessage(`[DIAG] symbol-resolve failed for ${newGroupName}: ${e?.message ?? e}`);
+		}
+		this.session.showInformationMessage(
+			`[DIAG] symbol-resolve ${newGroupName}: ${JSON.stringify(newSymbolFiles)}`);
 
 		const toPath = (e: SymbolFileEntry) => typeof e === 'string' ? e : e.path;
 		const toTextAddr = (e: SymbolFileEntry) => typeof e === 'string' ? undefined : e.textAddr;
 
-		// 首次加载：只 add 尚未加载过的文件；loadedSymbolFiles 只增不减。
+		// [ardb-load-once] 必须跳过重复加载。
+		// 重复 add-symbol-file 会让 GDB 触发 new_objfile 事件，进而清空所有
+		// 已装断点（含 prewarm 装好的 PollEntryBP），于是 Poll 永远是 0。
 		const filesToAdd = newSymbolFiles.filter(e => !this.loadedSymbolFiles.has(toPath(e)));
 
 		return Promise.all([...clearOldPromises, ...clearOldFuncBorderPromises])
@@ -437,6 +467,11 @@ export class BreakpointGroups {
 			}
 		}
 		return undefined;
+	}
+
+	// [ardb-prewarm-register] 供外部（debug-ready 的预加载）登记已加载的符号文件。
+	public markSymbolLoaded(filePath: string): void {
+		this.loadedSymbolFiles.add(filePath);
 	}
 
 	public getNextBreakpointGroup(): string {

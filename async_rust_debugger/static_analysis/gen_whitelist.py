@@ -130,6 +130,11 @@ def _extract_crate_name(symbol: str) -> str:
         if idx > 0:
             return inner[:idx]
 
+    # [ardb-spawn-entry] spawn 入口归属到泛型参数里的用户 crate
+    uc = _spawn_entry_user_crate(s)
+    if uc:
+        return uc
+
     # 普通路径：crate::module::item
     idx = s.find("::")
     if idx > 0:
@@ -166,12 +171,67 @@ def _detect_user_crate(crate_name: str, file_path: str | None) -> bool:
 # 分组白名单生成（JSON 格式）
 # -------------------------
 
+# [ardb-spawn-entry] spawn 包装出的 poll 入口。
+# 形如：<task_management::task::TaskInner>::new_async_raw<pipetest::...::{closure#0}>
+# 返回类型是 Poll<...>，泛型参数里带用户 crate 路径。
+# [ardb-spawn-entry] 两种形态都要覆盖：
+#   <...>::new_async_raw<pipetest::...>
+#   ::new_async_raw::{async_block#0}<pipetest::...>
+_RE_SPAWN_ENTRY = re.compile(
+    r"(?:new_async_raw|new_raw|spawn_raw|spawn_async)"
+    r"(?:::\{async_(?:block|fn)#\d+\})?"
+    r"\s*<"
+)
+
+
+def _is_spawn_entry(sym: str, return_type: str | None) -> bool:
+    """[ardb-spawn-entry] 是否是 spawn 包装出的 poll 入口。"""
+    if not _RE_SPAWN_ENTRY.search(sym):
+        return False
+    # 必须返回 Poll<...>，否则不是可 poll 的东西
+    return "core::task::poll::Poll<" in (return_type or "")
+
+
+def _spawn_entry_user_crate(sym: str) -> str | None:
+    """[ardb-spawn-entry] 从 spawn 入口的泛型参数里取出用户 crate 名。
+
+    例：<task_management::task::TaskInner>::new_async_raw<pipetest::a::b::{closure#0}>
+        -> "pipetest"
+    """
+    m = _RE_SPAWN_ENTRY.search(sym)
+    if not m:
+        return None
+    rest = sym[m.end():]
+    # 取第一个 <...> 的内容（注意可能有嵌套）
+    depth = 1
+    i = 0
+    while i < len(rest) and depth > 0:
+        c = rest[i]
+        if c == '<':
+            depth += 1
+        elif c == '>':
+            depth -= 1
+        i += 1
+    inner = rest[:i - 1].strip()
+    if not inner:
+        return None
+    # 泛型参数的第一段路径（去掉可能的 &, mut, impl 等前缀）
+    inner = inner.lstrip('&').lstrip(' ')
+    idx = inner.find('::')
+    if idx > 0:
+        return inner[:idx]
+    return None
+
+
 def _classify_symbol(sym: str, return_type: str | None) -> str:
     """对符号进行分类：async（异步 poll 函数）或 sync（同步函数）。"""
     rt = return_type or ""
     if "core::task::poll::Poll<" in rt:
         return "async"
     if "{async_fn#" in sym or "{async_block#" in sym:
+        return "async"
+    # [ardb-spawn-entry] spawn 包装出的 poll 入口也视为 async
+    if _is_spawn_entry(sym, rt):
         return "async"
     return "sync"
 

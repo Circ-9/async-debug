@@ -154,6 +154,355 @@ _CO_META = {}          # coro_id -> (poll_sym, this_ptr)
 _CO_POLL_SEQ = {}      # coro_id -> poll_count
 _TLS_STACK = {}        # thread_num -> [coro_id, ...]
 
+# [ardb-proc-min] 进程归属的最小实现。
+#
+# 目标：让快照带上 pid，使前端能按进程分组。不做 _PROC_STATES 的全量迁移。
+# pid 必须在 poll 断点命中时捕获——快照时间点上 gp 可能指向内核任务（pid=0）。
+_CO_PID = {}           # coro_id -> pid
+_PID_TO_NAME = {}      # pid -> program name（hook 写入，可能为空）
+
+# TaskInner 字段偏移（DWARF 实测，sizeof=280）
+_OFF_TASK_NAME = 136       # Box<str> data ptr
+_OFF_TASK_PROCESS_ID = 248
+# TaskInner.fut 的 data 指针（cid 的 this_ptr 来源）
+_OFF_TASK_FUT = 32
+_OFF_TASK_NAME_BYTES = 168   # [ardb-task-name] 指向名字字符串首字节
+
+
+def _u64_or_none(addr: int):
+    """读 8 字节；失败返回 None。避免 GDB Rust 语言模式下的 `*(unsigned long*)` 失效。"""
+    try:
+        inf = gdb.selected_inferior()
+        return struct.unpack("<Q", bytes(inf.read_memory(addr, 8)))[0]
+    except Exception:
+        return None
+
+
+def _current_task_ptr():
+    """gp + 0x20 -> __PERCPU_CURRENT_TASK_PTR（RISC-V per-CPU）。"""
+    try:
+        gp = _reg_u64("gp")
+    except Exception:
+        return None
+    if not gp:
+        return None
+    return _u64_or_none(gp + 0x20)
+
+
+def _current_pid() -> int:
+    """返回当前任务的 process_id；失败返回 0。"""
+    tp = _current_task_ptr()
+    if not tp:
+        return 0
+    pid = _u64_or_none(tp + _OFF_TASK_PROCESS_ID)
+    return int(pid or 0)
+
+
+# [ardb-task-name] 内核态读到的「当前用户任务名」，供与 pid 配对。
+_PENDING_TASK_NAME: list = [""]
+
+
+# [ardb-task-name-filter] 内核任务名特征：含空格（如 "syscall 57"）、
+# 以 ktask/kernel 开头、纯数字等。用户程序名来自 ELF 文件名，不含空格。
+def _looks_like_kernel_task(name: str) -> bool:
+    if not name:
+        return True
+    if " " in name:
+        return True
+    low = name.lower()
+    if low.startswith(("ktask", "kernel", "user", "idle", "main")):
+        return True
+    if name.isdigit():
+        return True
+    return False
+
+
+def _read_current_task_name() -> str:
+    """从当前任务的 TaskInner +168 读名字（内核态有效）。
+
+    返回清洗后的程序名（去掉前导 '/'）；读不到或看起来是内核任务名时返回空串。
+    """
+    try:
+        tp = _current_task_ptr()
+        if not tp:
+            return ""
+        p = _u64_or_none(tp + _OFF_TASK_NAME_BYTES)
+        if not p:
+            return ""
+        inf = gdb.selected_inferior()
+        raw = bytes(inf.read_memory(p, 64))
+        name = raw.split(b"\x00")[0].decode("utf-8", "ignore").strip()
+        name = name.lstrip("/")
+        if _looks_like_kernel_task(name):
+            return ""
+        return name
+    except Exception:
+        return ""
+
+
+def _pid_name(pid: int) -> str:
+    """进程名。pid=0 固定为 kernel；其余查 _PID_TO_NAME，查不到返回空串。"""
+    if pid == 0:
+        return "kernel"
+    return _PID_TO_NAME.get(pid, "")
+
+
+# [ardb-pid-by-name] 程序名 -> pid 的缓存。进程表遍历成本高，缓存住。
+_NAME_TO_PID: dict[str, int] = {}
+# Executor 字段偏移（DWARF 实测，sizeof=344）
+_OFF_ARC_DATA = 16      # [ardb-pid-single-active] Arc<T>: [strong][weak][T...]
+_OFF_EXEC_PID = 40
+_OFF_EXEC_ZOMBIE = 336
+# PID2PC: Mutex<BTreeMap<u64, Arc<Executor>>>
+_BTREE_B = 6                 # rust 标准库 const B: usize = 6
+_BTREE_CAPACITY = 2 * _BTREE_B - 1
+_OFF_LEAF_KEYS = 8
+_OFF_LEAF_VALS = 96
+_OFF_LEAF_LEN = 184          # u64: 低16=parent_idx, 高16=len
+_OFF_INTERNAL_EDGES = 192    # LeafNode(sizeof=192) 之后是 edges
+
+
+def _btree_node_is_leaf(addr: int) -> bool:
+    """BTreeMap 节点类型判断。
+
+    rust 的 LeafNode/InternalNode 没有显式 tag，但两者的 len 字段位置相同，
+    且 InternalNode 在 +0 处内嵌一个完整的 LeafNode。所以判断依据是：
+    keys 区（+8 起 11 个 slot）里是否存在「看起来像有效 key」的值。
+    这里用更稳的办法：len<=11 且 len==0 时 keys 全 0 视为叶子。
+    实际使用中，本函数只做启发式，失败时由调用方兜底。
+    """
+    n = _u64_or_none(addr + _OFF_LEAF_LEN)
+    if n is None:
+        return False
+    return 0 <= (n & 0xffff) <= _BTREE_CAPACITY
+
+
+def _btree_len(node: int) -> int:
+    """[ardb-btree-len-fix] 读节点元素个数。
+
+    rust LeafNode 布局（实测 sizeof=192）：
+      parent@+0, keys@+8, vals@+96, parent_idx@+184(u16), len@+186(u16)
+    直接读 +186 会跨字段，所以读 +184 的 u64 取高 16 位。
+    """
+    raw = _u64_or_none(node + _OFF_LEAF_LEN)
+    if raw is None:
+        return -1
+    return (raw >> 16) & 0xffff
+
+
+def _walk_btree(root: int, out: list, depth: int = 0) -> None:
+    """递归遍历 rust BTreeMap，收集 (key, value_ptr)。"""
+    if depth > 4 or not root:
+        return
+    n = _btree_len(root)
+    if n < 0 or n > _BTREE_CAPACITY:
+        return
+    # 叶子：keys (+8) 与 vals (+96)
+    for i in range(n):
+        k = _u64_or_none(root + _OFF_LEAF_KEYS + i * 8)
+        v = _u64_or_none(root + _OFF_LEAF_VALS + i * 8)
+        if k is not None and v is not None and v:
+            out.append((k, v))
+    # 内部节点：被内嵌的 LeafNode 之后是 edges
+    # 判断是否有 edges：若 +_OFF_INTERNAL_EDGES 处的一组指针看起来像节点地址
+    if n > 0:
+        first_edge = _u64_or_none(root + _OFF_INTERNAL_EDGES)
+        if first_edge and (first_edge >> 48) in (0xffff, 0x0):
+            # 递归子节点（数量 = n + 1）
+            for i in range(n + 1):
+                e = _u64_or_none(root + _OFF_INTERNAL_EDGES + i * 8)
+                if e:
+                    _walk_btree(e, out, depth + 1)
+
+
+_PID2PC_ADDR_CACHE: list = []   # [ardb-pid-lookup-elf] 单元素缓存
+
+
+def _pid2pc_addr_from_nm() -> int | None:
+    """从内核 ELF 的 nm 输出里取 PID2PC 的绝对地址（缓存）。"""
+    if _PID2PC_ADDR_CACHE:
+        return _PID2PC_ADDR_CACHE[0]
+    import subprocess
+    import glob
+
+    # 找内核 ELF：优先当前 objfile，其次常见构建产物
+    candidates = []
+    try:
+        for obj in gdb.objfiles():
+            fn = getattr(obj, "filename", "") or ""
+            if "user_boot" in fn or fn.endswith(".elf"):
+                candidates.append(fn)
+    except Exception:
+        pass
+    candidates.extend(glob.glob("/home/doris/async-os/apps/user_boot/*.elf"))
+
+    for elf in candidates:
+        try:
+            out = subprocess.run(
+                ["riscv64-linux-gnu-nm", elf],
+                capture_output=True, text=True, timeout=20,
+            ).stdout
+        except Exception:
+            continue
+        for line in out.splitlines():
+            if "PID2PC" in line:
+                parts = line.split()
+                if len(parts) >= 3:
+                    try:
+                        addr = int(parts[0], 16)
+                    except ValueError:
+                        continue
+                    _PID2PC_ADDR_CACHE.append(addr)
+                    return addr
+    return None
+
+
+def _lookup_pid_by_program(name: str) -> int:
+    """通过 PID2PC 进程表，按程序名反查 pid。结果缓存。"""
+    if not name:
+        return 0
+    cached = _NAME_TO_PID.get(name)
+    if cached:
+        return cached
+    # [ardb-pid-lookup-elf] 优先用 nm 解析内核 ELF 的符号表。
+    # 原因：Rust static 在 DWARF 里可能是 complex DWARF expression，
+    # lookup_global_symbol / info address 都拿不到；而内核是 -no-pie
+    # 静态链接，nm 给出的地址就是运行时地址。
+    root_mutex = None
+    try:
+        root_mutex = _pid2pc_addr_from_nm()
+    except Exception as _e:
+        _DIAG_LOG(f'[DIAG] PID2PC nm 解析失败: {_e}')
+    if root_mutex:
+        _DIAG_LOG(f'[DIAG] PID2PC from nm = {hex(root_mutex)}')
+    else:
+        for cand in ("executor::executor::PID2PC", "executor::PID2PC"):
+            try:
+                root_mutex = _try_addr_by_info_address(cand)
+            except Exception:
+                root_mutex = None
+            if root_mutex:
+                _DIAG_LOG(f'[DIAG] PID2PC via info_address({cand}) = {hex(root_mutex)}')
+                break
+    if not root_mutex:
+        _DIAG_LOG('[DIAG] PID2PC NOT FOUND by any method')
+        return 0
+    # Mutex<T>.data 在 +16
+    btree_owner = _u64_or_none(root_mutex + 16)
+    if not btree_owner:
+        return 0
+    pairs: list = []
+    _walk_btree(btree_owner, pairs)
+    for _pid, arc in pairs:
+        # [ardb-arc-offset-fix] Arc<T> 布局：[strong][weak][T...]
+        # arc 指针指向 strong 计数，Executor 数据在 +16。
+        ex = arc + 16
+        if not ex:
+            continue
+        zombie = _u64_or_none(ex + _OFF_EXEC_ZOMBIE)
+        if zombie is None:
+            continue
+        p = _u64_or_none(ex + _OFF_EXEC_PID)
+        if p is None:
+            continue
+        nm = _PID_TO_NAME.get(p, "")
+        if nm == name:
+            _NAME_TO_PID[name] = p
+            return p
+    return 0
+
+
+# [ardb-pid-cache] 内核态预取到的「活跃用户进程 pid」。
+# 用户态 poll 命中时页表是用户的，读不到内核的 PID2PC，只能用这个缓存。
+_ACTIVE_PID: list = [0]
+
+
+def _refresh_active_pid_in_kernel() -> int:
+    """在内核态刷新活跃用户进程 pid（遍历 PID2PC）。返回读到的 pid 或 0。"""
+    try:
+        root_mutex = _pid2pc_addr_from_nm()
+    except Exception:
+        return 0
+    if not root_mutex:
+        return 0
+    btree_owner = _u64_or_none(root_mutex + 16)
+    if not btree_owner:
+        return 0
+    pairs: list = []
+    try:
+        _walk_btree(btree_owner, pairs)
+    except Exception:
+        return 0
+    _DIAG_LOG(f'[DIAG] refresh: base={hex(root_mutex)} owner={hex(btree_owner)} pairs={len(pairs)}')
+    for _key, arc in pairs:
+        ex = arc + _OFF_ARC_DATA
+        pid = _u64_or_none(ex + _OFF_EXEC_PID)
+        zombie = _u64_or_none(ex + _OFF_EXEC_ZOMBIE)
+        if pid and pid != 0 and zombie == 0:
+            _ACTIVE_PID[0] = int(pid)
+            # [ardb-task-name] 把当前任务名和这个 pid 配对记录
+            nm = _read_current_task_name()
+            if nm:
+                _PENDING_TASK_NAME[0] = nm
+                # 已有名字且不是占位符时不覆盖（防止内核任务名冲掉真名）
+                prev = _PID_TO_NAME.get(int(pid), "")
+                if not prev or prev.startswith("进程 #"):
+                    _PID_TO_NAME[int(pid)] = nm
+                    _DIAG_LOG(f'[DIAG] refresh: paired pid={pid} name="{nm}"')
+            return int(pid)
+    _DIAG_LOG('[DIAG] refresh: no active pid found')
+    return 0
+
+
+def _program_pid() -> int:
+    """当前用户程序的 pid。
+
+    [ardb-pid-single-active] 顺序：
+      1. 按程序名查（需要 _PID_TO_NAME 有记录，目前未实现 hook 记录，通常落到 2）
+      2. 进程表里第一个「非僵尸、pid != 0」的进程
+    """
+    for cand in (_active_program, _CURRENT_USER_PROGRAM):
+        if cand and cand not in ("kernel", "unknown", "user"):
+            p = _lookup_pid_by_program(cand)
+            if p:
+                return p
+
+    # [ardb-pid-cache] 用户态读不到内核地址，直接用内核态刷新的缓存
+    if _ACTIVE_PID[0]:
+        return _ACTIVE_PID[0]
+
+    # 2) 取进程表里第一个活跃用户进程（仅在内核态有效）
+    try:
+        root_mutex = _pid2pc_addr_from_nm()
+    except Exception as _e:
+        _DIAG_LOG(f'[DIAG] _program_pid: nm failed {_e}')
+        root_mutex = None
+    if not root_mutex:
+        _DIAG_LOG('[DIAG] _program_pid: no root_mutex')
+        return 0
+    btree_owner = _u64_or_none(root_mutex + 16)
+    _DIAG_LOG(f'[DIAG] _program_pid: base={hex(root_mutex)} owner={hex(btree_owner) if btree_owner else None}')
+    if not btree_owner:
+        return 0
+    pairs: list = []
+    try:
+        _walk_btree(btree_owner, pairs)
+    except Exception as _e:
+        _DIAG_LOG(f'[DIAG] _program_pid: walk failed {_e}')
+        return 0
+    _DIAG_LOG(f'[DIAG] _program_pid: walk found {len(pairs)} pairs')
+    for _key, arc in pairs:
+        ex = arc + _OFF_ARC_DATA
+        pid = _u64_or_none(ex + _OFF_EXEC_PID)
+        zombie = _u64_or_none(ex + _OFF_EXEC_ZOMBIE)
+        _DIAG_LOG(f'[DIAG] _program_pid:   key={_key} arc={hex(arc)} ex={hex(ex)} pid={pid} zombie={zombie}')
+        if pid and pid != 0 and zombie == 0:
+            _DIAG_LOG(
+                f'[DIAG] _program_pid: fallback -> pid={pid} (zombie={zombie})'
+            )
+            return int(pid)
+    return 0
+
 def _thread_id() -> int:
     t = gdb.selected_thread()
     return t.num if t is not None else 0
@@ -1246,6 +1595,13 @@ class PollEntryBP(gdb.Breakpoint):
     @_profiled("poll_entry")
     def stop(self) -> bool:
         t_s = _profile_now()
+        # [ardb-pid-cache] 内核态 poll 时刷新活跃进程 pid（用户态读不到内核地址）
+        try:
+            _pc_now = _current_pc()
+            if _in_addr_ranges(_pc_now, _KERNEL_RANGES):
+                _refresh_active_pid_in_kernel()
+        except Exception:
+            pass
         # 程序门控：先激活命中 vCPU 的程序桶，再核对断点归属；
         # 交叉命中（多程序并行）静默继续，零错记。
         try:
@@ -1270,6 +1626,17 @@ class PollEntryBP(gdb.Breakpoint):
 
         if poll_sym and this_ptr and _is_async_symbol(poll_sym):
             cid, is_new = _get_or_make_coro_id(poll_sym, this_ptr)
+            # [ardb-proc-min] 在 poll 时刻记录归属进程。
+            # 此处该协程正在运行，gp 指向的 CurrentTask 就是它本身。
+            try:
+                _pid_now = _current_pid()
+                # [ardb-pid-by-name] gp 路径读不到时（用户态 poll），按程序名反查。
+                if not _pid_now:
+                    _pid_now = _program_pid()
+                if _pid_now:
+                    _CO_PID[cid] = _pid_now
+            except Exception:
+                pass
             depth = _push_coro(cid)
             # gdb.FinishBreakpoint is broken on RISC-V (GDB 15): the C-level
             # bpfinishpy_pre_stop_hook may crash with an assertion failure even
@@ -1479,6 +1846,35 @@ class ARDTraceUserCrateCommand(gdb.Command):
             f'[ARD] trace-user-crate {crate}: {traced} async symbols traced '
             f'(total {len(syms)} async, {len(crate_info.get("symbols", []))} symbols)\n'
         )
+        # [ardb-bp-verify] 立刻查 GDB 里是否真有这些断点
+        try:
+            _info = gdb.execute("info breakpoints", to_string=True)
+            _DIAG_LOG(f'[DIAG] === info breakpoints after trace-user-crate ===')
+            for _ln in _info.splitlines()[:60]:
+                _DIAG_LOG(f'[DIAG] {_ln}')
+        except Exception as _e:
+            _DIAG_LOG(f'[DIAG] info breakpoints failed: {_e}')
+
+        # [ardb-pollbp-dump] 把实际装上的 poll 断点地址写进诊断日志，
+        # 便于和 nm 里的真实 poll 入口比对。
+        try:
+            lines = []
+            for bp in _CREATED_BPS:
+                try:
+                    lines.append(
+                        f'[DIAG]   PollEntryBP loc="{bp.location}" '
+                        f'sym="{getattr(bp, "poll_sym", "")}" '
+                        f'enabled={bp.enabled} hit={bp.hit_count}'
+                    )
+                except Exception:
+                    pass
+            _DIAG_LOG(
+                f'[DIAG] trace-user-crate {crate}: {traced} BPs installed'
+            )
+            for ln in lines:
+                _DIAG_LOG(ln)
+        except Exception:
+            pass
 
 
 class ARDResetCommand(gdb.Command):
@@ -1595,8 +1991,15 @@ class ARDGetSnapshotCommand(gdb.Command):
         tid = _thread_id()
         stack = _TLS_STACK.get(tid, [])
         
+        # [ardb-proc-min] 顶层也带一份当前进程信息（可能为 0，表示停在核心里）
+        try:
+            _top_pid = _current_pid()
+        except Exception:
+            _top_pid = 0
         snapshot = {
             "thread_id": tid,
+            "pid": _top_pid,
+            "process_name": _pid_name(_top_pid),
             "path": []
         }
         
@@ -1626,6 +2029,7 @@ class ARDGetSnapshotCommand(gdb.Command):
             except Exception:
                 pass
 
+            _node_pid = _CO_PID.get(cid, 0)
             snapshot["path"].append({
                 "type": node_type,
                 "cid": cid,
@@ -1635,7 +2039,10 @@ class ARDGetSnapshotCommand(gdb.Command):
                 "state": state_val,
                 "file": async_file,
                 "fullname": async_fullname,
-                "line": async_line
+                "line": async_line,
+                # [ardb-proc-min] 进程归属，供前端按进程分组
+                "pid": _node_pid,
+                "process_name": _pid_name(_node_pid),
             })
             
         # 2. Extract the physical stack tail (frames above the top traced function).
@@ -1725,6 +2132,13 @@ class ARDGetSnapshotCommand(gdb.Command):
                         # reversing phys_tail) so that CID numbers increase
                         # with nesting depth, matching the logical call order.
                         if this_ptr:
+                            # [ardb-proc-min-phys] 物理栈帧也带 pid。
+                            # 这里的 pid 只能在快照时刻取（gp 此刻指向当前任务）；
+                            # 若为 0 表示正停在内核上下文里，交给前端归到 kernel。
+                            try:
+                                _phys_pid = _current_pid()
+                            except Exception:
+                                _phys_pid = 0
                             phys_tail.append({
                                 "type": frame_type,
                                 "cid": None,
@@ -1735,12 +2149,23 @@ class ARDGetSnapshotCommand(gdb.Command):
                                 "file": phys_file,
                                 "fullname": phys_fullname,
                                 "line": phys_line,
+                                "pid": _phys_pid,
+                                "process_name": _pid_name(_phys_pid),
                                 "_this_ptr": this_ptr,
                                 "_fname": fname,
                             })
                             frame = frame.older()
                             continue
 
+                    # [ardb-proc-min-phys] 有 cid 时以 poll 时刻的记录为准
+                    _phys_pid2 = 0
+                    if node_cid:
+                        _phys_pid2 = _CO_PID.get(node_cid, 0)
+                    if not _phys_pid2:
+                        try:
+                            _phys_pid2 = _current_pid()
+                        except Exception:
+                            _phys_pid2 = 0
                     phys_tail.append({
                         "type": frame_type,
                         "cid": node_cid,
@@ -1750,7 +2175,9 @@ class ARDGetSnapshotCommand(gdb.Command):
                         "state": node_state,
                         "file": phys_file,
                         "fullname": phys_fullname,
-                        "line": phys_line
+                        "line": phys_line,
+                        "pid": _phys_pid2,
+                        "process_name": _pid_name(_phys_pid2),
                     })
                 frame = frame.older()
 
@@ -1786,6 +2213,11 @@ class ARDGetSnapshotCommand(gdb.Command):
                         item["poll"] = _CO_POLL_SEQ.get(cid_phys, 0)
                         item["addr"] = hex(this_ptr)
                         item["state"] = _read_env_state(fname, this_ptr)
+                        # [ardb-proc-min] 以 poll 时刻记录的 pid 为准
+                        _rp = _CO_PID.get(cid_phys, 0)
+                        if _rp:
+                            item["pid"] = _rp
+                            item["process_name"] = _pid_name(_rp)
                 except Exception:
                     pass
 

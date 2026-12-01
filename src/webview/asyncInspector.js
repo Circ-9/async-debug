@@ -54,10 +54,83 @@
             return;
         }
 
+        // [ardb-proc-group] 按进程分组渲染。
+        // 根节点各自带 pid；同一 pid 下的根节点归到同一个进程组。
+        // pid 缺失时（后端未提供/物理栈回退）归入 pid=0 组，显示为 "kernel"。
+        const groups = new Map();
         roots.forEach(root => {
-            const rootElement = createTreeNode(root, 0);
-            container.appendChild(rootElement);
+            const pid = (root.pid !== undefined && root.pid !== null) ? root.pid : 0;
+            if (!groups.has(pid)) {
+                groups.set(pid, {
+                    pid,
+                    name: root.process_name || '',
+                    roots: [],
+                });
+            }
+            groups.get(pid).roots.push(root);
         });
+
+        const sorted = Array.from(groups.values()).sort((a, b) => {
+            // kernel (0) 放最后，其余按 pid 升序
+            if (a.pid === 0) return 1;
+            if (b.pid === 0) return -1;
+            return a.pid - b.pid;
+        });
+
+        sorted.forEach(g => {
+            container.appendChild(createProcessGroup(g));
+        });
+    }
+
+    /**
+     * [ardb-proc-group] 一个进程的标题行 + 其下所有树的容器。
+     * 进程名优先；没有名字时显示 "进程 #pid"；pid=0 固定显示 kernel。
+     */
+    function createProcessGroup(group) {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'proc-group';
+
+        // ---- header ----
+        const header = document.createElement('div');
+        header.className = 'proc-header';
+
+        const caret = document.createElement('span');
+        caret.className = 'proc-caret';
+        caret.textContent = '\u25be';   // ▾
+
+        const label = document.createElement('span');
+        label.className = 'proc-label';
+        const name = group.pid === 0
+            ? 'kernel'
+            : (group.name || `\u8fdb\u7a0b #${group.pid}`);
+        label.textContent = name;
+
+        const count = document.createElement('span');
+        count.className = 'proc-count';
+        count.textContent = `${group.roots.length}  \u6761\u94fe`;
+
+        header.appendChild(caret);
+        header.appendChild(label);
+        header.appendChild(count);
+        wrapper.appendChild(header);
+
+        // ---- body ----
+        const body = document.createElement('div');
+        body.className = 'proc-body';
+        group.roots.forEach(root => {
+            body.appendChild(createTreeNode(root, 0));
+        });
+        wrapper.appendChild(body);
+
+        // 折叠/展开
+        header.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const collapsed = body.style.display === 'none';
+            body.style.display = collapsed ? '' : 'none';
+            caret.textContent = collapsed ? '\u25be' : '\u25b8';
+        });
+
+        return wrapper;
     }
 
     function createTreeNode(node, depth) {

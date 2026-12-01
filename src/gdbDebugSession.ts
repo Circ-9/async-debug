@@ -107,6 +107,8 @@ export interface AttachRequestArguments extends DebugProtocol.AttachRequestArgum
     }>;
     filePathToBreakpointGroupNames?: { functionArguments: string; functionBody: string; isAsync: boolean };
     breakpointGroupNameToDebugFilePaths?: { functionArguments: string; functionBody: string; isAsync: boolean };
+    // [ardb-prewarm] 在程序开始执行前预加载这些用户程序的符号并预装追踪断点。
+    preload_user_symbols?: string[];
     profileTs?: boolean;       // experiment B: enable TS-side OS profiling
     profileTsLog?: string;     // experiment B: also append [ARD-PROFILE-TS] lines to this file
 }
@@ -140,6 +142,10 @@ export class GDBDebugSession extends DebugSession {
     private inferiorStarted = false;
     private gdbReady = false;       // GDB process has connected and is ready to accept commands
     private isAttachMode = false;   // true when using attach (QEMU) mode
+    // [ardb-prewarm-gate] prewarm 完成信号：首次 continue 必须等它，
+    // 否则程序会先跑过目标函数，poll 断点形同虚设。
+    private prewarmDone: Promise<void> = Promise.resolve();
+    private prewarmAwaited = false;
     private program = '';
     private programArgs: string[] = [];
     private cwd = '';
@@ -672,6 +678,12 @@ export class GDBDebugSession extends DebugSession {
             return;
         }
         try {
+            // [ardb-prewarm-gate] 首次 continue 前确保预加载已完成
+            if (!this.prewarmAwaited) {
+                this.prewarmAwaited = true;
+                await this.prewarmDone;
+                this.tsDiag('[ts-diag] prewarm-gate: released first continue');
+            }
             await this.cleanupVariables();
 
             if (!this.inferiorStarted && !this.isAttachMode) {
@@ -1399,6 +1411,65 @@ export class GDBDebugSession extends DebugSession {
                     }
                 }
 
+                // [ardb-prewarm] 程序尚未开始执行（QEMU 带 -S），此刻预加载用户
+                // 符号并预装追踪断点，才能保证目标函数第一次执行时断点已经就位。
+                if (attachConfig.preload_user_symbols?.length) {
+                  // [ardb-prewarm-sync] 在这里就等它跑完，而不是只存一个 Promise。
+                  // 否则用户按下第一次 F5 时预加载可能还没完成，断点装晚了就不命中。
+                  await (async () => {
+                    for (const groupName of attachConfig.preload_user_symbols!) {
+                        try {
+                            const resolver: any = (this.breakpointGroups as any)?.session?.breakpointGroupNameToDebugFilePaths;
+                            const spec = attachConfig.breakpointGroupNameToDebugFilePaths;
+                            const fallback = spec
+                                ? toFunctionString({ body: spec.functionBody, args: [spec.functionArguments] })
+                                : '() => []';
+                            const resolved = typeof resolver === 'function'
+                                ? resolver(groupName)
+                                : eval(fallback)(groupName);
+                            const files: string[] = Array.isArray(resolved)
+                                ? resolved.map((e: any) => typeof e === 'string' ? e : e.path)
+                                : [];
+                            this.tsDiag(`[ts-diag] prewarm ${groupName}: files=${JSON.stringify(files)}`);
+                            for (const f of files) {
+                                const ok = await this.miDebugger!.addSymbolFile(f, undefined).catch(() => false);
+                                this.tsDiag(`[ts-diag] prewarm ${groupName}: addSymbolFile(${f}) => ${ok}`);
+                                // [ardb-prewarm-register] 登记，避免切组时重复加载
+                                // （重复加载会触发 new_objfile，把刚装好的断点清掉）。
+                                if (ok) {
+                                    (this.breakpointGroups as any)?.markSymbolLoaded?.(f);
+                                }
+                            }
+                            // 白名单四连：把该 crate 的 poll 断点一次性装上
+                            const send = (cmd: string): Promise<string> =>
+                                this.miDebugger!.sendCliCommand(cmd).then(() => '').catch(() => '');
+                            // [ardb-prewarm-program] 必须先把「当前用户程序」设成该组名。
+                            // 否则 PollEntryBP 的程序门控（program vs _active_program）
+                            // 永远不通过，断点命中了也会被静默丢弃，Poll 恒为 0。
+                            await send(`ardb-set-current-program ${groupName}`);
+                            this.tsDiag(`[ts-diag] prewarm ${groupName}: current-program set`);
+                            await send('ardb-gen-whitelist');
+                            const payload = JSON.stringify({ enabled_crates: [groupName] });
+                            await send(`ardb-update-whitelist ${payload}`);
+                            await send('ardb-load-whitelist');
+                            const traceOut = await this.miDebugger!
+                                .sendCliCommand(`ardb-trace-user-crate ${groupName}`)
+                                .then(() => '').catch(() => '');
+                            // [ardb-prewarm-kernel] 同时追踪内核侧的 user_task_top
+                            // （在 trampoline crate 里）。它的 poll 发生在内核态，
+                            // 是刷新「活跃进程 pid」缓存的唯一可靠时机。
+                            await send('ardb-trace-user-crate trampoline');
+                            this.tsDiag(`[ts-diag] prewarm: trampoline traced`);
+                            this.tsDiag(`[ts-diag] prewarm ${groupName}: trace-user-crate done`);
+                            void traceOut;
+                        } catch (e: any) {
+                            this.tsDiag(`[ts-diag] prewarm ${groupName} failed: ${e?.message ?? e}`);
+                        }
+                    }
+                  })();
+                  this.tsDiag('[ts-diag] prewarm-sync: all preloads finished before debug-ready returns');
+                }
+
                 // Auto-insert function-name hook breakpoints into GDB.
                 // These drive dynamic breakpoint group selection (e.g. syscall_exec
                 // determines which user process to switch to). Like borders, they are
@@ -1806,19 +1877,47 @@ export class GDBDebugSession extends DebugSession {
                         const filepath = v[0].file;
                         const lineNumber = v[0].line;
                         const borders = this.breakpointGroups?.getCurrentBreakpointGroup()?.borders;
+                        let matched = false;
                         if (borders) {
                             for (const border of borders) {
                                 if (this.matchesBorder({file: filepath, line: lineNumber, function: v[0].function}, border, 'user_to_kernel')) {
-                                    this.pendingBreakpointNode = undefined;
-                                    // PC was already in kernel (no single-step run happened);
-                                    // clear any stale single-step profile context just in case.
-                                    this.endSingleStepProfile();
-                                    this.osStateTransition(new OSEvent(OSEvents.AT_KERNEL));
-                                    return;
+                                    matched = true;
+                                    break;
                                 }
                             }
                         }
-                        this.sendUserStoppedEvent();
+                        if (!matched) {
+                            this.sendUserStoppedEvent();
+                            return;
+                        }
+                        // [ardb-utok-sepc] 命中的内核函数可能是内核自己被反复 poll 的
+                        // 协程（async-os 的 user_task_top），不是真正的 U→K 过渡。
+                        // 判据与 K→U 侧一致：读 sepc——指向用户才是真过渡，
+                        // 指向内核就是内核内部调用，静默继续（否则会无限切组）。
+                        this.miDebugger!.sendCommand('data-evaluate-expression "$sepc"').then(sepcRes => {
+                            const sepcStr = sepcRes.result('value') || '';
+                            const sepc = parseAddr(sepcStr);
+                            const realTransition = sepc !== undefined
+                                && isUserAddr(sepc, this.userMemoryRanges);
+                            if (!realTransition) {
+                                this.tsDiag(`[ts-diag] U→K border hit but sepc=kernel (${sepcStr}) — kernel internal poll, continuing silently`);
+                                this.pendingBreakpointNode = undefined;
+                                this.endSingleStepProfile();
+                                this.miDebugger!.continue();
+                                return;
+                            }
+                            this.tsDiag(`[ts-diag] U→K border hit, sepc=user (${sepcStr}) — real transition`);
+                            this.pendingBreakpointNode = undefined;
+                            // PC was already in kernel (no single-step run happened);
+                            // clear any stale single-step profile context just in case.
+                            this.endSingleStepProfile();
+                            this.osStateTransition(new OSEvent(OSEvents.AT_KERNEL));
+                        }).catch(() => {
+                            // 读 sepc 失败：回退原行为（按真过渡处理）
+                            this.pendingBreakpointNode = undefined;
+                            this.endSingleStepProfile();
+                            this.osStateTransition(new OSEvent(OSEvents.AT_KERNEL));
+                        });
                     });
                     return;
                 }

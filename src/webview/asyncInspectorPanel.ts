@@ -359,6 +359,9 @@ export class AsyncInspectorPanel {
                 file: rootNode.file,
                 fullname: rootNode.fullname,
                 line: rootNode.line,
+                // [ardb-proc-group]
+                pid: (rootNode as any).pid,
+                process_name: (rootNode as any).process_name,
                 children: []
             };
             this._treeRoots.set(rootKey, root);
@@ -367,6 +370,9 @@ export class AsyncInspectorPanel {
             root.poll = rootNode.poll;
             root.state = rootNode.state;
             root.space = (rootNode as any).space;
+            // [ardb-proc-group]
+            root.pid = (rootNode as any).pid;
+            root.process_name = (rootNode as any).process_name;
         }
 
         this.mergePathIntoTree(root, snapshot.path, rootIndex + 1);
@@ -396,6 +402,9 @@ export class AsyncInspectorPanel {
                         file: node.file,
                         fullname: node.fullname,
                         line: node.line,
+                        // [ardb-proc-group]
+                        pid: (node as any).pid,
+                        process_name: (node as any).process_name,
                         children: [],
                     };
                     current.children.push(child);
@@ -404,6 +413,9 @@ export class AsyncInspectorPanel {
                     child.poll = node.poll;
                     child.state = node.state;
                     child.space = (node as any).space;
+                    // [ardb-proc-group]
+                    child.pid = (node as any).pid;
+                    child.process_name = (node as any).process_name;
                 }
                 current = child;
             } else {
@@ -422,6 +434,9 @@ export class AsyncInspectorPanel {
                         file: node.file,
                         fullname: node.fullname,
                         line: node.line,
+                        // [ardb-proc-group]
+                        pid: (node as any).pid,
+                        process_name: (node as any).process_name,
                         children: [],
                     };
                     current.children.push(child);
@@ -505,5 +520,8 @@ interface TreeNode {
     file?: string;
     fullname?: string;
     line?: number;
+    // [ardb-proc-group] 进程归属，用于前端分组
+    pid?: number;
+    process_name?: string;
     children: TreeNode[];
 }
