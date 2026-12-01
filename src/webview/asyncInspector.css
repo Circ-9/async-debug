@@ -179,6 +179,25 @@ h3 {
     margin-top: 2px;
 }
 
+/* [ardb-sync-collapse-css] 同步帧折叠摘要行 */
+.collapse-row {
+    cursor: pointer;
+    opacity: 0.6;
+    font-style: italic;
+    user-select: none;
+}
+
+.collapse-row:hover {
+    opacity: 0.9;
+    background: var(--vscode-list-hoverBackground, rgba(255,255,255,0.06));
+    border-radius: 3px;
+}
+
+.collapse-label {
+    font-size: 11px;
+    color: var(--vscode-descriptionForeground, #999);
+}
+
 /* -----------------------------------------------------------------------
    Trace Root section
    ----------------------------------------------------------------------- */

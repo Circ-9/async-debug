@@ -11,6 +11,9 @@
     // Trace root state (仅展示当前已 trace 的函数)
     let traceRoots = [];
 
+    // [ardb-sync-collapse] 被用户展开的同步帧折叠块（key → true）
+    const expandedCollapse = new Set();
+
     // Flat candidates fallback
     let candidates = [];
 
@@ -212,17 +215,78 @@
             });
         });
 
-        // Render children
+        // [ardb-sync-collapse] 渲染子节点，连续 sync 段做折叠
         if (node.children && node.children.length > 0) {
             const childrenContainer = document.createElement('div');
             childrenContainer.className = 'node-children';
-            node.children.forEach(child => {
-                childrenContainer.appendChild(createTreeNode(child, depth + 1));
-            });
+            renderChildrenCollapsed(childrenContainer, node, depth);
             div.appendChild(childrenContainer);
         }
 
         return div;
+    }
+
+    /**
+     * [ardb-sync-collapse] 渲染子节点，把连续的同类型（sync）段收拢。
+     *
+     * 规则：连续 sync 子节点 > 3 个时，保留首尾各 1 个，
+     * 中间折叠为一行摘要，点击展开。异步节点不折叠。
+     */
+    function renderChildrenCollapsed(container, node, depth) {
+        const kids = node.children || [];
+        const COLLAPSE_THRESHOLD = 3;
+        let i = 0;
+        while (i < kids.length) {
+            const child = kids[i];
+            if (child.type !== 'sync') {
+                container.appendChild(createTreeNode(child, depth + 1));
+                i++;
+                continue;
+            }
+            // 找连续 sync 段的终点
+            let j = i;
+            while (j < kids.length && kids[j].type === 'sync') j++;
+            const runLen = j - i;
+            if (runLen <= COLLAPSE_THRESHOLD) {
+                for (let k = i; k < j; k++) {
+                    container.appendChild(createTreeNode(kids[k], depth + 1));
+                }
+                i = j;
+                continue;
+            }
+            // 首
+            container.appendChild(createTreeNode(kids[i], depth + 1));
+            // 中间
+            const hidden = kids.slice(i + 1, j - 1);
+            const key = (node.cid ?? -1) + ':' + i + ':' + j;
+            if (expandedCollapse.has(key)) {
+                hidden.forEach(c => container.appendChild(createTreeNode(c, depth + 1)));
+            } else {
+                container.appendChild(createCollapseRow(hidden.length, key, depth + 1));
+            }
+            // 尾
+            container.appendChild(createTreeNode(kids[j - 1], depth + 1));
+            i = j;
+        }
+    }
+
+    /**
+     * [ardb-sync-collapse] 折叠摘要行：不参与选中高亮，点击展开。
+     */
+    function createCollapseRow(count, key, depth) {
+        const row = document.createElement('div');
+        row.className = 'tree-node collapse-row';
+        row.style.marginLeft = `${depth * 20}px`;
+        const label = document.createElement('span');
+        label.className = 'collapse-label';
+        label.textContent = `+${count} \u4e2a\u540c\u6b65\u5e27`;
+        row.appendChild(label);
+        row.addEventListener('click', (e) => {
+            e.stopPropagation();
+            expandedCollapse.add(key);
+            renderTree(treeData);
+        });
+        return row;
     }
 
     function selectNode(cid) {
