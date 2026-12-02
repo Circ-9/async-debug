@@ -154,10 +154,8 @@ _CO_META = {}          # coro_id -> (poll_sym, this_ptr)
 _CO_POLL_SEQ = {}      # coro_id -> poll_count
 _TLS_STACK = {}        # thread_num -> [coro_id, ...]
 
-# [ardb-proc-min] 进程归属的最小实现。
-#
-# 目标：让快照带上 pid，使前端能按进程分组。不做 _PROC_STATES 的全量迁移。
-# pid 必须在 poll 断点命中时捕获——快照时间点上 gp 可能指向内核任务（pid=0）。
+# Process identity is captured at poll entry and the coroutine state is kept
+# in a PID-owned bucket. Snapshot-time gp may refer to a kernel task (pid=0).
 _CO_PID = {}           # coro_id -> pid
 _PID_TO_NAME = {}      # pid -> program name（hook 写入，可能为空）
 
@@ -384,9 +382,6 @@ def _lookup_pid_by_program(name: str) -> int:
     """通过 PID2PC 进程表，按程序名反查 pid。结果缓存。"""
     if not name:
         return 0
-    cached = _NAME_TO_PID.get(name)
-    if cached:
-        return cached
     # [ardb-pid-lookup-elf] 优先用 nm 解析内核 ELF 的符号表。
     # 原因：Rust static 在 DWARF 里可能是 complex DWARF expression，
     # lookup_global_symbol / info address 都拿不到；而内核是 -no-pie
@@ -416,28 +411,30 @@ def _lookup_pid_by_program(name: str) -> int:
         return 0
     pairs: list = []
     _walk_btree(btree_owner, pairs)
+    matches = set()
     for _pid, arc in pairs:
-        # [ardb-arc-offset-fix] Arc<T> 布局：[strong][weak][T...]
-        # arc 指针指向 strong 计数，Executor 数据在 +16。
         ex = arc + 16
         if not ex:
             continue
         zombie = _u64_or_none(ex + _OFF_EXEC_ZOMBIE)
-        if zombie is None:
+        if zombie == 1:
             continue
         p = _u64_or_none(ex + _OFF_EXEC_PID)
-        if p is None:
-            continue
-        nm = _PID_TO_NAME.get(p, "")
-        if nm == name:
-            _NAME_TO_PID[name] = p
-            return p
+        if p:
+            nm = _PID_TO_NAME.get(int(p), "")
+            if nm == name:
+                matches.add(int(p))
+    if len(matches) == 1:
+        pid = matches.pop()
+        _NAME_TO_PID[name] = pid
+        return pid
     return 0
 
 
 # [ardb-pid-cache] 内核态预取到的「活跃用户进程 pid」。
 # 用户态 poll 命中时页表是用户的，读不到内核的 PID2PC，只能用这个缓存。
-_ACTIVE_PID: list = [0]
+_ACTIVE_PID: list = [0]  # legacy fallback for callers without a GDB thread
+_ACTIVE_PID_BY_THREAD: dict[int, int] = {}
 
 
 def _refresh_active_pid_in_kernel() -> int:
@@ -466,10 +463,14 @@ def _refresh_active_pid_in_kernel() -> int:
         if not pid or pid == 0:
             continue
         zombie = _u64_or_none(ex + _OFF_EXEC_ZOMBIE)
+        proc_state = _PROC_STATES.setdefault(int(pid), _new_process_state(int(pid)))
+        proc_state["is_zombie"] = zombie == 1
         if zombie == 1:          # 明确的僵尸，跳过
             continue
         # 从 Executor 自身读名字（这是最可靠的来源）
         nm = _executor_task_name(ex) or _PID_TO_NAME.get(int(pid), "")
+        if nm:
+            proc_state["name"] = nm
         if nm:
             _PID_TO_NAME[int(pid)] = nm
             _DIAG_LOG(f'[DIAG] proc-name-match: pid={pid} name="{nm}"')
@@ -479,7 +480,17 @@ def _refresh_active_pid_in_kernel() -> int:
         _DIAG_LOG('[DIAG] refresh: no active pid found')
         return 0
 
-    # 当前任务的 task 名（如果 gp 指向用户 task）作为最优先判据
+    # TaskInner.process_id disambiguates two concurrent processes with the
+    # same task name. Read it before falling back to name matching.
+    current_pid = _current_pid()
+    if current_pid and any(pid == current_pid for pid, _ in alive):
+        nm = next((name for pid, name in alive if pid == current_pid), "")
+        if nm:
+            _PID_TO_NAME[current_pid] = nm
+        _ACTIVE_PID[0] = current_pid
+        _ACTIVE_PID_BY_THREAD[_thread_id()] = current_pid
+        return current_pid
+
     cur_name = _read_current_task_name()
 
     # 0) 唯一活跃进程 + 已知当前任务名 → 直接配对（单进程场景）
@@ -490,29 +501,38 @@ def _refresh_active_pid_in_kernel() -> int:
             _PID_TO_NAME[pid0] = cur_name
             _DIAG_LOG(f'[DIAG] multi-proc-v2: single alive pid={pid0} named "{cur_name}"')
         _ACTIVE_PID[0] = pid0
+        _ACTIVE_PID_BY_THREAD[_thread_id()] = pid0
         return pid0
 
-    # 1) 当前任务名精确匹配
-    for pid, nm in alive:
-        if cur_name and nm == cur_name:
-            _ACTIVE_PID[0] = pid
-            return pid
-    # 2) _active_program 精确匹配
+    # Names are useful only when they identify one process. Duplicate names
+    # are common when the same executable is started twice.
+    name_hits = [pid for pid, nm in alive if cur_name and nm == cur_name]
+    if len(name_hits) == 1:
+        _ACTIVE_PID[0] = name_hits[0]
+        _ACTIVE_PID_BY_THREAD[_thread_id()] = name_hits[0]
+        return name_hits[0]
     target = _active_program or _CURRENT_USER_PROGRAM
-    if target and target not in ("kernel", "unknown", "user"):
-        for pid, nm in alive:
-            if nm == target:
-                _ACTIVE_PID[0] = pid
-                return pid
+    target_hits = [pid for pid, nm in alive
+                   if target not in (None, "kernel", "unknown", "user") and nm == target]
+    if len(target_hits) == 1:
+        _ACTIVE_PID[0] = target_hits[0]
+        _ACTIVE_PID_BY_THREAD[_thread_id()] = target_hits[0]
+        return target_hits[0]
     # 3) 当前任务名只匹配到唯一进程
     if cur_name:
         hits = [pid for pid, nm in alive if nm == cur_name]
         if len(hits) == 1:
             _ACTIVE_PID[0] = hits[0]
+            _ACTIVE_PID_BY_THREAD[_thread_id()] = hits[0]
             return hits[0]
-    # 4) 回退：第一个活跃进程（单进程场景正确）
-    _ACTIVE_PID[0] = alive[0][0]
-    return alive[0][0]
+    # No identity match is safe when several processes are alive.
+    if len(alive) == 1:
+        pid = alive[0][0]
+        _ACTIVE_PID[0] = pid
+        _ACTIVE_PID_BY_THREAD[_thread_id()] = pid
+        return pid
+    _DIAG_LOG(f'[DIAG] refresh: ambiguous active process (current task={cur_name!r})')
+    return 0
 
 
 def _program_pid() -> int:
@@ -522,15 +542,17 @@ def _program_pid() -> int:
       1. 按程序名查（需要 _PID_TO_NAME 有记录，目前未实现 hook 记录，通常落到 2）
       2. 进程表里第一个「非僵尸、pid != 0」的进程
     """
+    # A per-thread PID captured from TaskInner beats name lookup. The same
+    # executable may be running more than once at the same time.
+    active_pid = _ACTIVE_PID_BY_THREAD.get(_thread_id(), 0)
+    if active_pid:
+        return active_pid
+
     for cand in (_active_program, _CURRENT_USER_PROGRAM):
         if cand and cand not in ("kernel", "unknown", "user"):
             p = _lookup_pid_by_program(cand)
             if p:
                 return p
-
-    # [ardb-pid-cache] 用户态读不到内核地址，直接用内核态刷新的缓存
-    if _ACTIVE_PID[0]:
-        return _ACTIVE_PID[0]
 
     # 2) 取进程表里第一个活跃用户进程（仅在内核态有效）
     try:
@@ -552,16 +574,22 @@ def _program_pid() -> int:
         _DIAG_LOG(f'[DIAG] _program_pid: walk failed {_e}')
         return 0
     _DIAG_LOG(f'[DIAG] _program_pid: walk found {len(pairs)} pairs')
+    target = _active_program or _CURRENT_USER_PROGRAM
+    candidates = []
     for _key, arc in pairs:
         ex = arc + _OFF_ARC_DATA
         pid = _u64_or_none(ex + _OFF_EXEC_PID)
         zombie = _u64_or_none(ex + _OFF_EXEC_ZOMBIE)
-        _DIAG_LOG(f'[DIAG] _program_pid:   key={_key} arc={hex(arc)} ex={hex(ex)} pid={pid} zombie={zombie}')
-        if pid and pid != 0 and zombie == 0:
-            _DIAG_LOG(
-                f'[DIAG] _program_pid: fallback -> pid={pid} (zombie={zombie})'
-            )
-            return int(pid)
+        if not pid or int(pid) == 0 or zombie == 1:
+            continue
+        name = _executor_task_name(ex) or _PID_TO_NAME.get(int(pid), "")
+        candidates.append((int(pid), name))
+    named = [pid for pid, name in candidates if target and name == target]
+    if len(named) == 1:
+        return named[0]
+    if len(candidates) == 1:
+        return candidates[0][0]
+    _DIAG_LOG(f'[DIAG] _program_pid: ambiguous candidates={candidates!r} target={target!r}')
     return 0
 
 def _thread_id() -> int:
@@ -581,6 +609,8 @@ def _get_or_make_coro_id(poll_sym: str, this_ptr: int):
         _CO_BY_KEY[key] = cid
         _CO_META[cid] = key
         _CO_POLL_SEQ[cid] = 0
+        if _ACTIVE_STATE_PID in _PROC_STATES:
+            _PROC_STATES[_ACTIVE_STATE_PID]["next_cid"] = _CO_NEXT_ID
         return cid, True
     return cid, False
 
@@ -721,12 +751,6 @@ _BUCKET_GLOBALS = (
     ("async_symbol_set", "_ASYNC_SYMBOL_SET"),
     ("callsite_installed", "_CALLSITE_INSTALLED_FOR_FN"),
     ("callsite_addrs_by_fn", "_CALLSITE_ADDRS_BY_FN"),
-    ("active_roots", "_ACTIVE_ROOTS"),
-    ("co_by_key", "_CO_BY_KEY"),
-    ("co_meta", "_CO_META"),
-    ("co_poll_seq", "_CO_POLL_SEQ"),
-    ("tls_stack", "_TLS_STACK"),
-    ("co_next_id", "_CO_NEXT_ID"),
 )
 
 
@@ -741,12 +765,6 @@ def _new_bucket() -> dict:
         "async_symbol_set": None,
         "callsite_installed": set(),
         "callsite_addrs_by_fn": {},
-        "active_roots": set(),
-        "co_by_key": {},
-        "co_meta": {},
-        "co_poll_seq": {},
-        "tls_stack": {},
-        "co_next_id": 1,
     }
 
 
@@ -773,6 +791,70 @@ def _activate_program(name: str) -> None:
         _PROGRAM_STATES[name] = bucket
     for k, g in _BUCKET_GLOBALS:
         globals()[g] = bucket[k]
+
+
+# Coroutine identity and shadow stacks are process scoped. Keep CID allocation
+# global because the webview uses CID as its node key across process snapshots.
+_PROC_STATES: dict[int, dict] = {}
+_ACTIVE_STATE_PID: int | None = None
+_PROC_STATE_GLOBALS = (
+    ("co_by_key", "_CO_BY_KEY"),
+    ("co_meta", "_CO_META"),
+    ("co_poll_seq", "_CO_POLL_SEQ"),
+    ("tls_stack", "_TLS_STACK"),
+    ("co_pid", "_CO_PID"),
+    ("active_roots", "_ACTIVE_ROOTS"),
+)
+
+
+def _new_process_state(pid: int, name: str = "") -> dict:
+    return {
+        "pid": int(pid),
+        "name": name or _pid_name(int(pid)),
+        "is_zombie": False,
+        "next_cid": _CO_NEXT_ID,
+        "initialized": False,
+        "co_by_key": {},
+        "co_meta": {},
+        "co_poll_seq": {},
+        "tls_stack": {},
+        "co_pid": {},
+        "active_roots": set(),
+    }
+
+
+def _snapshot_process_state() -> dict:
+    return {key: globals()[global_name] for key, global_name in _PROC_STATE_GLOBALS}
+
+
+def _activate_process(pid: int, name: str = "") -> None:
+    """Swap coroutine maps and per-thread shadow stacks to the selected PID."""
+    global _ACTIVE_STATE_PID
+    pid = int(pid)
+    if pid == _ACTIVE_STATE_PID:
+        if name and pid in _PROC_STATES:
+            _PROC_STATES[pid]["name"] = name
+        return
+    if _ACTIVE_STATE_PID is not None:
+        old = _PROC_STATES.setdefault(
+            _ACTIVE_STATE_PID, _new_process_state(_ACTIVE_STATE_PID)
+        )
+        old.update(_snapshot_process_state())
+        old["next_cid"] = _CO_NEXT_ID
+    else:
+        # The PID table may have created a metadata-only state before the
+        # first poll. Seed it once so launch-time roots/config are not lost.
+        state = _PROC_STATES.setdefault(pid, _new_process_state(pid, name))
+        if not state.get("initialized"):
+            state.update(_snapshot_process_state())
+            state["initialized"] = True
+    state = _PROC_STATES.setdefault(pid, _new_process_state(pid, name))
+    if name:
+        state["name"] = name
+    state["initialized"] = True
+    _ACTIVE_STATE_PID = pid
+    for key, global_name in _PROC_STATE_GLOBALS:
+        globals()[global_name] = state[key]
 
 
 # -------------------------
@@ -810,6 +892,78 @@ def _classify_pc(pc: int) -> str:
         # RISC-V 复位向量区：QEMU 停靠的 hart 停在此处，不属于任何程序
         return "unknown"
     return _normalize_program_name(_CURRENT_USER_PROGRAM)
+
+
+# [ardb-space-fix] 已知内核 crate 前缀（按符号名的第一段判断）
+_KERNEL_CRATES = (
+    "task_management", "trampoline", "executor", "syscall", "syscalls",
+    "arch_boot", "axhal", "axlog", "axconfig", "axcpu", "axalloc",
+    "runtime", "taskctx", "async_mem", "async_vfs", "async_io",
+    "async_net", "async_fs", "axsync", "axtask", "spin", "kernel",
+    "uruntime", "sync", "vfs", "page_table", "linked_list",
+)
+
+
+def _space_of_symbol(sym: str) -> str:
+    """[ardb-space-fix] 按符号名判断特权级。
+
+    优先看 crate 前缀；用户程序名由 _CURRENT_USER_PROGRAM / _active_program 给出。
+    """
+    if not sym:
+        return "unknown"
+
+    # [ardb-space-fix3] 1) 符号里出现用户 crate 名 → 归用户（最高优先）
+    # 注意泛型参数形态 {async_block#0}<pipetest::main::...>，
+    # 用户 crate 前面是 '<' 或 ':'，所以直接查 "<uc>::" / "::<uc>::" / 开头。
+    # [ardb-space-fix4] 候选来源：全局变量 + 进程表里读到的真实程序名
+    user_cands = [_CURRENT_USER_PROGRAM, _active_program]
+    try:
+        user_cands.extend(_PID_TO_NAME.values())
+    except Exception:
+        pass
+    for uc in user_cands:
+        if not uc or uc in ("kernel", "unknown", "user"):
+            continue
+        if (sym.startswith(uc + "::")
+                or f"::{uc}::" in sym
+                or f"<{uc}::" in sym
+                or f"::{uc}::{uc}" in sym):
+            return "user"
+
+    # 2) 首段是已知内核 crate 或 ax* 前缀 → kernel
+    head = sym.split("::", 1)[0]
+    if head in _KERNEL_CRATES:
+        return "kernel"
+    if head.startswith("ax") and len(head) > 2:
+        return "kernel"
+
+    # 3) 运行库：交给地址兜底
+    if head in ("core", "alloc", "std", "compiler_builtins"):
+        return "unknown"
+
+    # 4) 无 crate 前缀的自由函数（如 schedule_with_sp_change）→ 内核侧
+    if "::" not in sym:
+        return "kernel"
+
+    return "unknown"
+
+
+def _space_of(addr: int) -> str:
+    """[ardb-space] 按地址返回 "kernel" / "user" / "unknown"。
+
+    与 _classify_pc 用同一套区间：
+    - 落在 _KERNEL_RANGES -> kernel
+    - 低于复位向量区 -> unknown（QEMU 停靠的 hart）
+    - 其余 -> user
+    """
+    try:
+        if _in_addr_ranges(addr, _KERNEL_RANGES):
+            return "kernel"
+        if addr < 0x2000:
+            return "unknown"
+        return "user"
+    except Exception:
+        return "unknown"
 
 
 def _current_program() -> str:
@@ -1663,6 +1817,19 @@ class PollEntryBP(gdb.Breakpoint):
                 _refresh_active_pid_in_kernel()
         except Exception:
             pass
+        # TaskInner.process_id is authoritative in kernel space. In user space
+        # gp cannot safely address TaskInner, so use the PID cached in kernel.
+        try:
+            _pc_for_pid = _current_pc()
+            if _in_addr_ranges(_pc_for_pid, _KERNEL_RANGES):
+                _state_pid = _current_pid()
+            else:
+                _state_pid = _ACTIVE_PID_BY_THREAD.get(_thread_id(), 0) or _program_pid()
+            _state_pid = int(_state_pid or 0)
+            _activate_process(_state_pid, _pid_name(_state_pid))
+        except Exception:
+            pass
+
         # 程序门控：先激活命中 vCPU 的程序桶，再核对断点归属；
         # 交叉命中（多程序并行）静默继续，零错记。
         try:
@@ -1687,15 +1854,11 @@ class PollEntryBP(gdb.Breakpoint):
 
         if poll_sym and this_ptr and _is_async_symbol(poll_sym):
             cid, is_new = _get_or_make_coro_id(poll_sym, this_ptr)
-            # [ardb-proc-min] 在 poll 时刻记录归属进程。
-            # 此处该协程正在运行，gp 指向的 CurrentTask 就是它本身。
+            # The PID context was resolved above using TaskInner in kernel
+            # space or the per-thread cache in user space. Keep kernel tasks
+            # (pid=0) in their own state instead of borrowing a stale user PID.
             try:
-                _pid_now = _current_pid()
-                # [ardb-pid-by-name] gp 路径读不到时（用户态 poll），按程序名反查。
-                if not _pid_now:
-                    _pid_now = _program_pid()
-                if _pid_now:
-                    _CO_PID[cid] = _pid_now
+                _CO_PID[cid] = int(_ACTIVE_STATE_PID or 0)
             except Exception:
                 pass
             depth = _push_coro(cid)
@@ -1963,6 +2126,9 @@ class ARDResetCommand(gdb.Command):
         global _active_program
         _PROGRAM_STATES.clear()
         _active_program = None
+        _PROC_STATES.clear()
+        global _ACTIVE_STATE_PID
+        _ACTIVE_STATE_PID = None
 
         _invalidate_whitelist_addrs()
 
@@ -1975,6 +2141,7 @@ class ARDResetCommand(gdb.Command):
         _PID_TO_NAME.clear()
         _NAME_TO_PID.clear()
         _ACTIVE_PID[0] = 0
+        _ACTIVE_PID_BY_THREAD.clear()
         _PENDING_TASK_NAME[0] = ""
         _PID2PC_ADDR_CACHE.clear()
         global _CO_NEXT_ID
@@ -2060,27 +2227,36 @@ class ARDGetSnapshotCommand(gdb.Command):
         stack = _TLS_STACK.get(tid, [])
         
         # [ardb-proc-min] 顶层也带一份当前进程信息（可能为 0，表示停在核心里）
+        _kernel_snapshot = False
         try:
-            _top_pid = _current_pid()
+            _pc_snapshot = _current_pc()
+            _kernel_snapshot = _in_addr_ranges(_pc_snapshot, _KERNEL_RANGES)
+            if _kernel_snapshot:
+                _top_pid = _current_pid()
+            else:
+                _top_pid = _ACTIVE_PID_BY_THREAD.get(tid, 0) or _program_pid()
         except Exception:
             _top_pid = 0
         # [ardb-snapshot-pid-fallback] 兜底顺序：
         #   1. _CO_PID 里已有记录（poll 时刻捕获，最可靠）
         #   2. _ACTIVE_PID 缓存（内核态刷新过）
         #   3. 此刻尝试刷新
-        if not _top_pid:
+        if not _top_pid and not _kernel_snapshot:
             for _c in stack:
                 _p = _CO_PID.get(_c, 0)
                 if _p:
                     _top_pid = _p
                     break
-        if not _top_pid and _ACTIVE_PID[0]:
-            _top_pid = _ACTIVE_PID[0]
-        if not _top_pid:
+        if not _top_pid and not _kernel_snapshot:
+            _top_pid = _ACTIVE_PID_BY_THREAD.get(tid, 0)
+        if not _top_pid and not _kernel_snapshot:
             try:
                 _top_pid = _refresh_active_pid_in_kernel()
             except Exception:
                 _top_pid = 0
+
+        _activate_process(int(_top_pid or 0), _pid_name(int(_top_pid or 0)))
+        stack = _TLS_STACK.get(tid, [])
 
         # [ardb-snapshot-name-fill] 名字兜底：
         # _PID_TO_NAME 里可能记在别的 pid 上（进程表里同名项），
@@ -2148,6 +2324,11 @@ class ARDGetSnapshotCommand(gdb.Command):
                 "process_name": _pid_name(_node_pid),
                 # [ardb-node-thread] 该节点所在的核/线程号
                 "thread_id": tid,
+                # [ardb-space] 优先按符号归属判，读不出再用地址兜底
+                "space": (
+                    _space_of_symbol(poll_sym) if _space_of_symbol(poll_sym) != "unknown"
+                    else _space_of(int(this_ptr) if this_ptr else 0)
+                ),
             })
             
         # 2. Extract the physical stack tail (frames above the top traced function).
@@ -2257,6 +2438,11 @@ class ARDGetSnapshotCommand(gdb.Command):
                                 "pid": _phys_pid,
                                 "process_name": _pid_name(_phys_pid),
                                 "thread_id": _thread_id(),
+                                # [ardb-space] 按符号归属判，兜底用地址
+                                "space": (
+                                    _space_of_symbol(fname) if _space_of_symbol(fname) != "unknown"
+                                    else _space_of(int(node_addr, 16) if isinstance(node_addr, str) else 0)
+                                ),
                                 "_this_ptr": this_ptr,
                                 "_fname": fname,
                             })
@@ -2285,6 +2471,11 @@ class ARDGetSnapshotCommand(gdb.Command):
                         "pid": _phys_pid2,
                         "process_name": _pid_name(_phys_pid2),
                         "thread_id": _thread_id(),
+                        # [ardb-space] 按符号归属判，兜底用地址
+                        "space": (
+                            _space_of_symbol(fname) if _space_of_symbol(fname) != "unknown"
+                            else _space_of(int(node_addr, 16) if isinstance(node_addr, str) else 0)
+                        ),
                     })
                 frame = frame.older()
 
@@ -2586,6 +2777,7 @@ class ARDSaveTraceStateCommand(gdb.Command):
             "co_poll_seq": co_poll_seq_dict,
             "tls_stack": tls_stack_dict,
             "co_next_id": _CO_NEXT_ID,
+            "active_pid": _ACTIVE_STATE_PID,
         }
         _SAVED_STATES[label] = state
         # 桶同步：当前全局状态即该程序的状态（引用交换，无序列化）
@@ -2668,6 +2860,7 @@ class ARDRestoreTraceStateCommand(gdb.Command):
         # 3. Restore coroutine tracking state (must happen before PollEntryBP
         #    re-install so that _push_coro / _CO_POLL_SEQ lookup sees the
         #    saved CID namespace and poll sequences).
+        _activate_process(int(state.get("active_pid") or _ACTIVE_STATE_PID or 0))
         global _CO_NEXT_ID
         _CO_BY_KEY.clear()
         for sym, ptr, cid in state.get("co_by_key", []):
@@ -2685,7 +2878,10 @@ class ARDRestoreTraceStateCommand(gdb.Command):
         for tid_str, stack in state.get("tls_stack", {}).items():
             _TLS_STACK[int(tid_str)] = [int(c) for c in stack]
 
-        _CO_NEXT_ID = int(state.get("co_next_id", 1))
+        _CO_NEXT_ID = max(_CO_NEXT_ID, int(state.get("co_next_id", 1)))
+        if _ACTIVE_STATE_PID is not None:
+            _PROC_STATES[_ACTIVE_STATE_PID].update(_snapshot_process_state())
+            _PROC_STATES[_ACTIVE_STATE_PID]["next_cid"] = _CO_NEXT_ID
 
         # 4. Delete existing breakpoints before re-installing to avoid
         #    exponential duplication across repeated kernel↔user group switches.
