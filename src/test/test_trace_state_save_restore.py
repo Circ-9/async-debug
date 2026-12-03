@@ -32,6 +32,11 @@ def test_save_restore_whitelist():
 
     label = "__test_save_restore__"
 
+    # Start from a clean program/PID context so this test is independent of
+    # earlier GDB source-file tests in the same process.
+    mod._activate_program(label)
+    mod._ACTIVE_ROOTS.clear()
+
     # Seed whitelist with known values.
     mod._WHITELIST_EXACT = {"test::fn_a", "test::fn_b"}
     mod._WHITELIST_PREFIX = ["test::pre_"]
