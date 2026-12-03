@@ -10,7 +10,7 @@
     "Debuggers"
   ],
   "activationEvents": [
-    "*"
+    "onDebugResolve:ardb"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -195,6 +195,10 @@
       {
         "command": "ardb.refreshSnapshot",
         "title": "ARD: Refresh Snapshot"
+      },
+      {
+        "command": "ardb.exportSession",
+        "title": "ARD: Export Session (AI JSON)"
       }
     ],
     "menus": {
@@ -218,5 +222,9 @@
   },
   "dependencies": {
     "@vscode/debugadapter": "^1.50.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Circ-9/async-debug.git"
   }
 }

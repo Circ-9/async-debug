@@ -1014,6 +1014,13 @@ export class GDBDebugSession extends DebugSession {
                 });
                 break;
 
+            // [ardb-export-cmd] 导出会话为 AI 可读的 JSON
+            case 'ardbExportSession':
+                this.handleArdExportSession(response, args).catch(err => {
+                    this.sendErrorResponse(response, 105, err.message);
+                });
+                break;
+
             case 'ardb-trace':
                 this.handleArdTrace(response, args).catch(err => {
                     this.sendErrorResponse(response, 103, err.message);
@@ -1248,6 +1255,34 @@ export class GDBDebugSession extends DebugSession {
             console.warn('[ardb] failed to remove whitelist_cache:', e);
         }
         response.body = {};
+        this.sendResponse(response);
+    }
+
+    // [ardb-export-cmd] 调用 Python 侧的 ardb-export-session
+    private async handleArdExportSession(
+        response: DebugProtocol.Response,
+        args: any,
+    ): Promise<void> {
+        const outPath = (args && args.path) || '';
+        if (!outPath) {
+            response.body = { ok: false, error: 'missing path' };
+            this.sendResponse(response);
+            return;
+        }
+        const escaped = outPath.replace(/"/g, '\\"');
+        // [ardb-export-fix2] sendCliCommand 返回 MINode 对象（不含 console 流），
+        // 必须用 captureConsoleOutput 才能拿到 Python 侧 gdb.write 的输出。
+        const out = await this.miDebugger!
+            .captureConsoleOutput(`ardb-export-session "${escaped}"`)
+            .catch((e: any) => `error: ${e?.message ?? e}`);
+        // [ardb-export-diag] 把实际输出写进诊断日志
+        this.tsDiag(`[ts-diag] export-session path="${outPath}" raw="${out.slice(0, 400)}"`);
+        const m = /(\d+) snapshots/.exec(out);
+        response.body = {
+            ok: out.includes('session exported'),
+            snapshots: m ? parseInt(m[1], 10) : 0,
+            output: out,
+        };
         this.sendResponse(response);
     }
 

@@ -315,6 +315,11 @@ def _walk_btree(root: int, out: list, depth: int = 0) -> None:
 
 _PID2PC_ADDR_CACHE: list = []   # [ardb-pid-lookup-elf] 单元素缓存
 
+# [ardb-ai-export] 会话级快照序列，供导出命令使用
+_SESSION_STARTED_AT = ""
+_SESSION_SEQ = [0]
+_SESSION_SNAPSHOTS: list = []
+
 
 _OFF_EXEC_MAIN_TASK = 232   # Arc<Task> -> TaskInner
 
@@ -2101,6 +2106,98 @@ class ARDTraceUserCrateCommand(gdb.Command):
             pass
 
 
+# [ardb-ai-export] 把扁平 path[] 按 cid 聚合成 tasks[]（选项 A：无 cid 节点
+# 挂到前面最近的协程上）。
+def _path_to_tasks(path: list) -> list:
+    tasks: list = []
+    cur = None
+    for node in path:
+        cid = node.get("cid")
+        if cid is not None:
+            cur = {
+                "cid": cid,
+                "func": node.get("func", ""),
+                "poll": node.get("poll", 0),
+                "state": node.get("state", 0),
+                "space": node.get("space", "unknown"),
+                "pid": node.get("pid", 0),
+                "path": [],
+            }
+            tasks.append(cur)
+            cur["path"].append({
+                "type": node.get("type", "async"),
+                "func": node.get("func", ""),
+                "cid": cid,
+                "poll": node.get("poll", 0),
+            })
+        else:
+            entry = {
+                "type": node.get("type", "sync"),
+                "func": node.get("func", ""),
+                "addr": node.get("addr", ""),
+            }
+            if cur is not None:
+                cur["path"].append(entry)
+            else:
+                # 前面还没有协程：建一个占位 task，保留信息不丢
+                tasks.append({
+                    "cid": None,
+                    "func": entry["func"],
+                    "poll": 0,
+                    "state": 0,
+                    "space": node.get("space", "unknown"),
+                    "pid": node.get("pid", 0),
+                    "path": [entry],
+                })
+    return tasks
+
+
+class ARDExportSessionCommand(gdb.Command):
+    """导出当前会话的全部快照为 AI 可读的 JSON（方案 §7.3 契约）。
+
+    Usage: ardb-export-session [输出路径]
+    不给路径时打印到 stdout。
+    """
+    def __init__(self):
+        super().__init__("ardb-export-session", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        # [ardb-export-fix3] gdb 不会剥离引号，这里手动去掉首尾的 " 或 '
+        out_path = arg.strip().strip('"').strip("'")
+        snapshots = []
+        programs = []
+        for snap in _SESSION_SNAPSHOTS:
+            prog = snap.get("process_name") or ""
+            if prog and prog not in programs and prog != "kernel":
+                programs.append(prog)
+            snapshots.append({
+                "seq": snap.get("seq", 0),
+                "thread_id": snap.get("thread_id", 0),
+                "program": prog,
+                "tasks": _path_to_tasks(snap.get("path", [])),
+            })
+
+        payload = {
+            "schema_version": 1,
+            "session": {
+                "started_at": _SESSION_STARTED_AT or "",
+                "programs": programs,
+            },
+            "snapshots": snapshots,
+        }
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+
+        if out_path:
+            try:
+                with open(out_path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                gdb.write(f"[ARD] session exported: {out_path} ({len(snapshots)} snapshots)\n")
+            except Exception as e:
+                gdb.write(f"[ARD] export failed: {e}\n")
+        else:
+            gdb.write(text + "\n")
+
+
 class ARDResetCommand(gdb.Command):
     def __init__(self):
         super().__init__("ardb-reset", gdb.COMMAND_USER)
@@ -2144,6 +2241,11 @@ class ARDResetCommand(gdb.Command):
         _ACTIVE_PID_BY_THREAD.clear()
         _PENDING_TASK_NAME[0] = ""
         _PID2PC_ADDR_CACHE.clear()
+        # [ardb-ai-export]
+        _SESSION_SNAPSHOTS.clear()
+        _SESSION_SEQ[0] = 0
+        global _SESSION_STARTED_AT
+        _SESSION_STARTED_AT = ""
         global _CO_NEXT_ID
         _CO_NEXT_ID = 1
 
@@ -2523,6 +2625,27 @@ class ARDGetSnapshotCommand(gdb.Command):
         # so we reverse them before appending to the path.
         snapshot["path"].extend(reversed(phys_tail))
             
+        # [ardb-pid-inherit] 同一快照内的节点应属于同一进程。
+        # 物理栈节点没走过 poll 断点，pid 可能是 0，用顶层 pid 补上。
+        if _top_pid:
+            for _node in snapshot.get("path", []):
+                if not _node.get("pid"):
+                    _node["pid"] = _top_pid
+                    if not _node.get("process_name"):
+                        _node["process_name"] = _top_name
+
+        # [ardb-ai-export] 记录到会话序列（导出命令用）
+        try:
+            global _SESSION_STARTED_AT
+            if not _SESSION_STARTED_AT:
+                import time as _t
+                _SESSION_STARTED_AT = _t.strftime("%Y-%m-%dT%H:%M:%S")
+            _SESSION_SEQ[0] += 1
+            snapshot["seq"] = _SESSION_SEQ[0]
+            _SESSION_SNAPSHOTS.append(snapshot)
+        except Exception:
+            pass
+
         # Output pure JSON for the Debug Adapter
         json_output = json.dumps(snapshot) + "\n"
         gdb.write(json_output)
@@ -3100,6 +3223,8 @@ def install():
     ARDSaveTraceStateCommand()
     ARDRestoreTraceStateCommand()
     ARDResetTraceStateCommand()
+    # [ardb-ai-export-register]
+    ARDExportSessionCommand()
     ARDSetCurrentProgramCommand()
     ARDSetMemoryRangesCommand()
     ARDGetVcpuProgramsCommand()
@@ -3116,4 +3241,4 @@ def install():
             pass
         _EVENTS_INSTALLED = True
 
-    gdb.write("[ARD] installed. Commands: ardb-gen-whitelist, ardb-load-whitelist, ardb-trace, ardb-get-snapshot, ardb-reset, ardb-get-whitelist-grouped, ardb-update-whitelist, ardb-infer-trace-root\n")
+    gdb.write("[ARD] installed. Commands: ardb-gen-whitelist, ardb-load-whitelist, ardb-trace, ardb-get-snapshot, ardb-reset, ardb-get-whitelist-grouped, ardb-update-whitelist, ardb-infer-trace-root, ardb-export-snapshot\n")

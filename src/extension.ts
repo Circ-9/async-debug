@@ -72,6 +72,48 @@ export function activate(context: vscode.ExtensionContext) {
         await inspectorPanel.refreshSnapshot();
     });
 
+    // [ardb-export-cmd] 把当前调试会话的全部快照导出为 AI 可读的 JSON
+    const exportSessionCommand = vscode.commands.registerCommand('ardb.exportSession', async () => {
+        const debugSession = vscode.debug.activeDebugSession;
+        if (!debugSession || debugSession.type !== 'ardb') {
+            vscode.window.showWarningMessage('No active ARD debug session');
+            return;
+        }
+        // [ardb-export-fix3] 默认路径放到工作区的 temp/ 下（原来 Uri.file('...')
+        // 会被解析成根目录 /ardb_session.json，没有写权限）
+        const ws = vscode.workspace.workspaceFolders?.[0]?.uri;
+        const defaultUri = ws
+            ? vscode.Uri.joinPath(ws, 'temp', 'ardb_session.json')
+            : vscode.Uri.file('ardb_session.json');
+        const target = await vscode.window.showSaveDialog({
+            filters: { 'JSON': ['json'] },
+            saveLabel: 'Export Session',
+            defaultUri,
+        });
+        if (!target) {
+            return;
+        }
+        try {
+            const resp: any = await debugSession.customRequest('ardbExportSession', {
+                path: target.fsPath,
+            });
+            if (resp?.ok) {
+                const open = await vscode.window.showInformationMessage(
+                    `Session exported: ${target.fsPath} (${resp.snapshots ?? 0} snapshots)`,
+                    'Open', 'Reveal');
+                if (open === 'Open') {
+                    await vscode.window.showTextDocument(target);
+                } else if (open === 'Reveal') {
+                    await vscode.commands.executeCommand('revealFileInOS', target);
+                }
+            } else {
+                vscode.window.showErrorMessage(`Export failed: ${resp?.error ?? 'unknown'}`);
+            }
+        } catch (e: any) {
+            vscode.window.showErrorMessage(`Export failed: ${e?.message ?? e}`);
+        }
+    });
+
     const traceFunctionCommand = vscode.commands.registerCommand('ardb.traceFunction', async () => {
         const editor = vscode.window.activeTextEditor;
         if (!editor) {
@@ -198,6 +240,7 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(
         openInspectorCommand,
         refreshSnapshotCommand,
+        exportSessionCommand,
         traceFunctionCommand,
         setBorderBreakpointsCmd,
         setHookBreakpointsCmd,
