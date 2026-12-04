@@ -2568,8 +2568,13 @@ def _path_to_tasks(path: list) -> list:
     for node in path:
         cid = node.get("cid")
         if cid is not None:
+            # [ardb-export-task-contract] 方案 §7.3 要求每个 task 带
+            # task_ptr 与 name：task_ptr 是 task 的一等身份，cid 退为辅助。
+            _t_name = _pid_name(node.get("pid", 0)) or ""
             cur = {
+                "task_ptr": node.get("task_ptr", ""),
                 "cid": cid,
+                "name": _t_name,
                 "func": node.get("func", ""),
                 "poll": node.get("poll", 0),
                 "state": node.get("state", 0),
@@ -2582,6 +2587,7 @@ def _path_to_tasks(path: list) -> list:
                 "type": node.get("type", "async"),
                 "func": node.get("func", ""),
                 "cid": cid,
+                "task_ptr": node.get("task_ptr", ""),
                 "poll": node.get("poll", 0),
             })
         else:
@@ -2595,7 +2601,9 @@ def _path_to_tasks(path: list) -> list:
             else:
                 # 前面还没有协程：建一个占位 task，保留信息不丢
                 tasks.append({
+                    "task_ptr": node.get("task_ptr", ""),
                     "cid": None,
+                    "name": _pid_name(node.get("pid", 0)) or "",
                     "func": entry["func"],
                     "poll": 0,
                     "state": 0,
