@@ -2,9 +2,11 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { ARDDebugAdapterFactory } from './debugAdapter';
 import { AsyncInspectorPanel } from './webview/asyncInspectorPanel';
+import { AsyncTreeDataProvider } from './webview/asyncSidebarTree'; // [ardb-sidebar-tree]
 import { Border } from './breakpointGroups';
 
 let inspectorPanel: AsyncInspectorPanel | undefined;
+let sidebarTreeProvider: AsyncTreeDataProvider | undefined; // [ardb-sidebar-tree]
 let whitelistWatcher: vscode.FileSystemWatcher | undefined;
 
 // Substitute common VS Code variables in a string from launch.json.
@@ -29,6 +31,19 @@ export function activate(context: vscode.ExtensionContext) {
 
     // Register DebugAdapterTracker EARLY — before any session starts —
     // so that stopped events from the very first session are captured.
+
+    // [ardb-sidebar-tree] 侧边栏精简视图（方案 §6）。
+    // 用 TreeDataProvider 而非 WebviewViewProvider：后者在本环境注册成功
+    // 但 resolveWebviewView 从不被调用，视图始终提示“没有可提供视图数据”。
+    sidebarTreeProvider = new AsyncTreeDataProvider();
+    try {
+        const treeReg = vscode.window.registerTreeDataProvider(
+            AsyncTreeDataProvider.viewType, sidebarTreeProvider);
+        context.subscriptions.push(treeReg);
+    } catch (e: any) {
+        // 注册失败不影响其余功能，仅忽略
+        console.error('[ardb] registerTreeDataProvider failed:', e);
+    }
     const trackerDisposable = vscode.debug.registerDebugAdapterTrackerFactory('ardb', {
         createDebugAdapterTracker: (_session: vscode.DebugSession) => {
             return {
@@ -37,6 +52,13 @@ export function activate(context: vscode.ExtensionContext) {
                         if (inspectorPanel) {
                             inspectorPanel.onDebugStopped(_session, message.body);
                         }
+                        // [ardb-sidebar-tree] 稍等快照落盘后刷新侧边栏
+                        setTimeout(() => {
+                            const ws = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+                            if (ws && sidebarTreeProvider) {
+                                sidebarTreeProvider.update(path.join(ws, 'temp', 'ardb_snapshot.json'));
+                            }
+                        }, 800);
                     }
                     if (message.type === 'event' && message.event === 'showInformationMessage') {
                         vscode.window.showInformationMessage(message.body);

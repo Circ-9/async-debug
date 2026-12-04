@@ -10,7 +10,9 @@
     "Debuggers"
   ],
   "activationEvents": [
-    "onDebugResolve:ardb"
+    "onDebugResolve:ardb",
+    "onView:ardbAsyncTreeView",
+    "onView:ardbAsyncTree"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -46,7 +48,12 @@
             }
           },
           "attach": {
-            "required": ["target", "cwd", "qemuPath", "qemuArgs"],
+            "required": [
+              "target",
+              "cwd",
+              "qemuPath",
+              "qemuArgs"
+            ],
             "properties": {
               "target": {
                 "type": "string",
@@ -109,12 +116,22 @@
               "kernel_memory_ranges": {
                 "type": "array",
                 "description": "Kernel address ranges as [start, end) hex string pairs",
-                "default": [["0xefffffffffffffff", "0xffffffffffffffff"]]
+                "default": [
+                  [
+                    "0xefffffffffffffff",
+                    "0xffffffffffffffff"
+                  ]
+                ]
               },
               "user_memory_ranges": {
                 "type": "array",
                 "description": "User address ranges as [start, end) hex string pairs",
-                "default": [["0x0000000000000000", "0xe000000000000000"]]
+                "default": [
+                  [
+                    "0x0000000000000000",
+                    "0xe000000000000000"
+                  ]
+                ]
               },
               "border_breakpoints": {
                 "type": "array",
@@ -155,8 +172,18 @@
             "executable": "${workspaceFolder}/os/target/riscv64gc-unknown-none-elf/release/os",
             "first_breakpoint_group": "kernel",
             "program_counter_id": 32,
-            "kernel_memory_ranges": [["0xefffffffffffffff", "0xffffffffffffffff"]],
-            "user_memory_ranges": [["0x0000000000000000", "0xe000000000000000"]]
+            "kernel_memory_ranges": [
+              [
+                "0xefffffffffffffff",
+                "0xffffffffffffffff"
+              ]
+            ],
+            "user_memory_ranges": [
+              [
+                "0x0000000000000000",
+                "0xe000000000000000"
+              ]
+            ]
           }
         ]
       }
@@ -208,6 +235,23 @@
           "when": "editorLangId == rust"
         }
       ]
+    },
+    "views": {
+      "ardb-inspector": [
+        {
+          "id": "ardbAsyncTree",
+          "name": "Logical Call Tree"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "ardb-inspector",
+          "title": "Async Inspector",
+          "icon": "resources/ardb.svg"
+        }
+      ]
     }
   },
   "scripts": {
@@ -226,5 +270,6 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/Circ-9/async-debug.git"
-  }
+  },
+  "publisher": "osdebugger"
 }
