@@ -41,6 +41,17 @@ KNOWN_FRAMEWORK_CRATES = {
     "tracing_subscriber", "tracing_appender", "tracing_log",
     # async 宏工具
     "async_trait", "async_stream",
+    # [ardb-whitelist-noise] async-os 生态库（非用户程序，归框架栏）
+    "smoltcp", "fatfs", "gimli", "xmas_elf", "addr2line", "object",
+    "lazy_static", "bitflags", "log", "spin", "linked_list", "page_table",
+    "memory_addr", "talc", "buddy_system_allocator", "percpu",
+    "compiler_builtins", "panic_unwind", "unwind", "allocator", "scheduler",
+    "fdt", "virtio_drivers", "driver_virtio", "driver_net", "driver_block",
+    "axalloc", "axerrno", "axlog", "axhal", "axsignal", "axfutex",
+    "axsync", "axtask", "axfs_devfs", "axfs_ramfs", "axnet", "axio",
+    "axmm", "axdriver", "axruntime", "axfeat", "axconfig", "axcpu",
+    "page_table_multiarch", "kernel_guard", "kspin", "timer_list",
+    "weak_map", "num_enum", "enum_dispatch", "tock_registers",
     # 标准库
     "core", "std", "alloc",
 }
@@ -105,7 +116,7 @@ def _extract_symbol_name(signature: str) -> str | None:
     return s[:i].strip()
 
 
-def _extract_crate_name(symbol: str) -> str:
+def _extract_crate_name(symbol: str) -> str | None:
     """
     从 Rust 符号中提取 crate 名（路径的第一段）。
 
@@ -116,6 +127,11 @@ def _extract_crate_name(symbol: str) -> str:
       "core::future::poll_with_context" -> "core"
     """
     s = symbol.strip()
+
+    # [ardb-whitelist-noise] C 风格签名（含空格，如 "void abort"、"int memcmp"、
+    # "FILE **__ofl_lock"）不是 Rust crate，返回 None 由调用方丢弃。
+    if " " in s or "(" in s:
+        return None
 
     # 尖括号 impl 块：<crate::Type as Trait>::method
     if s.startswith("<"):
@@ -157,12 +173,11 @@ def _detect_user_crate(crate_name: str, file_path: str | None) -> bool:
         fp = file_path.replace("\\", "/")
         if ".cargo/registry" in fp or "rustup/toolchains" in fp:
             return False
-        # 以 src/ 开头的相对路径几乎肯定是用户代码
-        if fp.startswith("src/") or fp.startswith("./src/"):
-            return True
-        # 非绝对路径且不含 .cargo —— 视为用户代码
-        if not fp.startswith("/") and ".cargo" not in fp:
-            return True
+        # [ardb-whitelist-noise] 原规则把 musl libc 的相对路径
+        # （src/stdio/ofl.c 等）也当成用户代码，导致 libc 全部进白名单。
+        # 改为：先查框架名单；相对路径单独不再构成用户代码的证据。
+        if crate_name in KNOWN_FRAMEWORK_CRATES:
+            return False
 
     return crate_name not in KNOWN_FRAMEWORK_CRATES
 
@@ -273,6 +288,8 @@ def gen_grouped_whitelist(out_path: str) -> dict:
     crate_files: dict[str, set] = {}  # crate 名 -> 文件路径集合
     for af in all_funcs:
         crate_name = _extract_crate_name(af["name"])
+        if crate_name is None:  # [ardb-whitelist-noise] C 风格签名，丢弃
+            continue
         if crate_name not in crate_files:
             crate_files[crate_name] = set()
         if af["file"]:
@@ -290,6 +307,8 @@ def gen_grouped_whitelist(out_path: str) -> dict:
     crates: dict[str, dict] = {}
     for af in all_funcs:
         crate_name = _extract_crate_name(af["name"])
+        if crate_name is None:  # [ardb-whitelist-noise]
+            continue
         is_user = crate_is_user.get(crate_name, False)
         kind = _classify_symbol(af["name"], af["return_type"])
 
@@ -385,6 +404,7 @@ def gen_default_whitelist():
     # 1. 生成分组 JSON（供 UI 展示全部函数）；同符号组合已缓存则跳过全量扫描
     grouped_path = os.path.join(out_dir, "poll_functions_grouped.json")
     key = _current_objfile_key()
+
     if _try_load_cached_grouped(key, grouped_path):
         gdb.write(f"[ARD] whitelist cache hit -> {grouped_path}\n")
     else:

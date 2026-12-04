@@ -200,6 +200,10 @@ export class GDBDebugSession extends DebugSession {
     private whitelistInitializedGroups: Set<string> = new Set();
     // 用户在 UI 改过 enabled crates → 下一次组切换需重跑 update+load。
     private whitelistDirty: boolean = false;
+    // [ardb-k2u-throttle]
+    private lastK2uAt: number = 0;
+    // [ardb-u2k-throttle]
+    private lastU2kAt: number = 0;
 
     constructor(opts: GDBDebugSessionOptions) {
         super();
@@ -1297,7 +1301,13 @@ export class GDBDebugSession extends DebugSession {
     private async handleArdTrace(response: DebugProtocol.Response, args: any): Promise<void> {
         if (!this.miDebugger) { response.body = {}; this.sendResponse(response); return; }
         const symbol = args?.symbol || '';
-        await this.miDebugger.sendCliCommand(`ardb-trace ${symbol}`);
+        // [ardb-trace-quote] 符号名可能含 '#'（{async_fn#0}），GDB 会当注释截断，
+        // 必须加引号；同时读回输出便于排障。
+        const quoted = `"${String(symbol).replace(/"/g, '\\"')}"`;
+        const out = await this.miDebugger
+            .captureConsoleOutput(`ardb-trace ${quoted}`)
+            .catch((e: any) => `error: ${e?.message ?? e}`);
+        this.tsDiag(`[ts-diag] trace symbol=${symbol} -> ${String(out).trim().slice(0, 150)}`);
         response.body = {};
         this.sendResponse(response);
     }
@@ -1325,13 +1335,44 @@ export class GDBDebugSession extends DebugSession {
     private async handleArdUpdateWhitelist(response: DebugProtocol.Response, args: any): Promise<void> {
         if (!this.miDebugger) { response.body = {}; this.sendResponse(response); return; }
         const enabledCrates = args?.enabledCrates || [];
+        // [ardb-apply-cardinality-2] 用户逐个 Trace 的函数，随 Apply 一并保留
+        const functionSymbols: string[] = args?.functionSymbols || [];
         this.whitelistEnabledCrates = enabledCrates;
         // 白名单内容将变化：已装的 callsite 断点与已初始化组的白名单都过期，
         // 置 dirty 让下一次组切换重跑 update+load（Python 侧会清空 callsite 集合）。
         this.whitelistDirty = true;
-        const payload = JSON.stringify({ enabled_crates: enabledCrates });
-        await this.miDebugger.sendCliCommand(`ardb-update-whitelist ${payload}`);
-        response.body = {};
+        const payload = JSON.stringify({
+            enabled_crates: enabledCrates,
+            function_symbols: functionSymbols,
+        });
+        await this.miDebugger.captureConsoleOutput(`ardb-update-whitelist ${payload}`);
+
+        // [ardb-whitelist-apply-now] 立即装断点，不等下一次组切换。
+        // 之前只写文件 + 置 dirty，用户点 Apply 后看不到任何变化。
+        const traceResults: string[] = [];
+        for (const crate of enabledCrates) {
+            try {
+                const out = await this.miDebugger.captureConsoleOutput(
+                    `ardb-trace-user-crate ${crate}`);
+                const m = /(\d+) BPs installed/.exec(out);
+                traceResults.push(`${crate}: ${m ? m[1] : '?'} BPs`);
+            } catch (e: any) {
+                traceResults.push(`${crate}: error`);
+            }
+        }
+        // [ardb-apply-cardinality-2] 补装用户逐个 Trace 的函数
+        let functionTraced = 0;
+        for (const sym of functionSymbols) {
+            try {
+                const quoted = `"${String(sym).replace(/"/g, '\\"')}"`;
+                const out = await this.miDebugger.captureConsoleOutput(`ardb-trace ${quoted}`);
+                if (/\[ARD\]/.test(out)) { functionTraced += 1; }
+            } catch { /* ignore */ }
+        }
+        this.tsDiag(
+            `[ts-diag] apply-whitelist: ${traceResults.join(', ')} | functions=${functionTraced}`);
+
+        response.body = { traceResults, functionTraced };
         this.sendResponse(response);
     }
 
@@ -1483,6 +1524,17 @@ export class GDBDebugSession extends DebugSession {
                             // 永远不通过，断点命中了也会被静默丢弃，Poll 恒为 0。
                             await send(`ardb-set-current-program ${groupName}`);
                             this.tsDiag(`[ts-diag] prewarm ${groupName}: current-program set`);
+                            // [ardb-prewarm-fresh] 用户符号刚加载完，强制刷新白名单，
+                            // 避免命中"符号未加载时"生成的旧缓存（那份不含本程序）。
+                            try {
+                                const cacheDir = path.join(this.tempDir, 'whitelist_cache');
+                                if (fs.existsSync(cacheDir)) {
+                                    for (const f of fs.readdirSync(cacheDir)) {
+                                        try { fs.unlinkSync(path.join(cacheDir, f)); } catch { /* ignore */ }
+                                    }
+                                    this.tsDiag(`[ts-diag] prewarm ${groupName}: whitelist cache cleared`);
+                                }
+                            } catch { /* ignore */ }
                             await send('ardb-gen-whitelist');
                             const payload = JSON.stringify({ enabled_crates: [groupName] });
                             await send(`ardb-update-whitelist ${payload}`);
@@ -1685,6 +1737,18 @@ export class GDBDebugSession extends DebugSession {
                 return;
             }
             this.tsDiag(`[ts-diag] K→U border hit, sepc=user (${sepcStr}) — real transition`);
+            // [ardb-k2u-throttle] 内核高频 poll 同一个用户任务时（user_task_top），
+            // 每次 poll 都产生一次真实的 K→U 转换。每次都切组会把用户断点
+            // 反复重建，永远追不上执行（实测断点编号涨到 1400+）。
+            // 500ms 内只认第一次。
+            const _now = Date.now();
+            if (this.lastK2uAt && _now - this.lastK2uAt < 500) {
+                this.tsDiag(`[ts-diag] K→U throttle: skip (${_now - this.lastK2uAt}ms)`);
+                this.pendingBreakpointNode = undefined;
+                this.miDebugger!.continue();
+                return;
+            }
+            this.lastK2uAt = _now;
             this.refreshNextGroupFromVcpuScan().then(() => {
                 this.osStateTransition(new OSEvent(OSEvents.AT_KERNEL_TO_USER_BORDER));
             });
@@ -1943,9 +2007,18 @@ export class GDBDebugSession extends DebugSession {
                             }
                             this.tsDiag(`[ts-diag] U→K border hit, sepc=user (${sepcStr}) — real transition`);
                             this.pendingBreakpointNode = undefined;
-                            // PC was already in kernel (no single-step run happened);
-                            // clear any stale single-step profile context just in case.
                             this.endSingleStepProfile();
+                            // [ardb-u2k-throttle] user_task_top 每次 poll 都会经过
+                            // trap_vector_base，若每次切换断点组，用户断点永远
+                            // 追不上执行（实测切组 49 次、断点编号 2100+）。
+                            // 300ms 内只认第一次 U→K。
+                            const _now = Date.now();
+                            if (this.lastU2kAt && _now - this.lastU2kAt < 300) {
+                                this.tsDiag(`[ts-diag] U→K throttle: skip (${_now - this.lastU2kAt}ms)`);
+                                this.miDebugger!.continue();
+                                return;
+                            }
+                            this.lastU2kAt = _now;
                             this.osStateTransition(new OSEvent(OSEvents.AT_KERNEL));
                         }).catch(() => {
                             // 读 sepc 失败：回退原行为（按真过渡处理）
@@ -2013,6 +2086,14 @@ export class GDBDebugSession extends DebugSession {
             });
         }
         else if (action.type === DebuggerActions.high_level_switch_breakpoint_group_to_low_level) {
+            // [ardb-u2k-no-switch] 方案 Y：用户组常驻，进入内核态不切组。
+            // 内核 poll 断点通过 program="" 常驻，无需为"进入内核"再切一次。
+            // 只有当前还没有用户符号（即仍在 kernel 组）时才真正切组。
+            const _hasUserSymbols = (this.breakpointGroups as any)?.hasLoadedUserSymbols?.() ?? false;
+            // [ardb-u2k-revert] 跳过切组的尝试已验证会让树里丢失 USER 节点：
+            // 边界断点 trap_vector_base 在相邻指令上会连续判出 K→U 再 U→K，
+            // 一旦跳过切组，错误状态就得不到纠正。恢复"总是切组"的行为。
+            this.singleStepThreadId = undefined;
             // 多核适配：过渡完成，解除单步序列的线程锁定
             this.singleStepThreadId = undefined;
             const highLevelName = this.breakpointGroups!.getCurrentBreakpointGroupName();

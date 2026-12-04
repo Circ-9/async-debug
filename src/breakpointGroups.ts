@@ -149,6 +149,12 @@ class BreakpointGroup {
 
 // Manages breakpoint caching, switching symbol files, and breakpoint group transitions.
 export class BreakpointGroups {
+
+	// [ardb-u2k-no-switch-2] 是否已经加载过用户程序的符号（即已进入用户组）。
+	// 方案 Y：用户组常驻，进入内核态不再切组，靠这个判断跳过切组动作。
+	hasLoadedUserSymbols(): boolean {
+		return this.loadedSymbolFiles.size > 0;
+	}
 	protected groups: BreakpointGroup[];
 	protected currentBreakpointGroupName: string;
 	protected nextBreakpointGroup: string;
@@ -257,7 +263,8 @@ export class BreakpointGroups {
 		console.log('[ardb] ', `[DBG] switching to group "${newGroupName}": ${newBpCount} user BPs, func borders=[${newFuncBorders.join(', ')}], func hooks=[${newFuncHooks.join(', ')}]`);
 		this.session.tsDiag?.(`[ts-diag] switch-to group="${newGroupName}" newBpCount=${newBpCount} files=[${this.groups[newIndex].setBreakpointsArguments.map(a => a.source.path).join(', ')}]`);
 
-		// 1. Clear old group's breakpoints from GDB (parallel, order doesn't matter)
+		// [ardb-user-bp-resident-revert] 用户断点常驻的尝试已验证会让断点状态
+		// 错乱（重复装载 / 位置不同步），回退到每次切组完整清→装的原有行为。
 		const clearOldPromises = this.groups[oldIndex].setBreakpointsArguments.map(
 			(e) => this.session.miDebugger.clearBreakPoints(e.source.path)
 		);
@@ -377,7 +384,41 @@ export class BreakpointGroups {
 					// 用户组探测器：符号常驻后 filesToAdd 仅首次非空，改用
 					// "该组是否配置了符号文件"判断是否用户组（内核组无文件）。
 					if (newSymbolFiles.length === 0) {
-						return;
+						// [ardb-kernel-group-trace] 内核组没有符号文件，但仍需装
+						// poll 断点——否则切到内核组时 newBpCount=0，等于空切一趟。
+						// 对已启用的内核 crate 逐个 trace，装完后内核组也有断点。
+						// 内核组只 trace 内核 crate：排除已加载的用户符号文件对应的
+						// 程序名（用户 crate 在内核组里没有符号，trace 也无意义）。
+						const enabled = this.session.getWhitelistEnabledCrates?.() ?? [];
+						const userPrograms = new Set<string>();
+						for (const arg of this.groups[newIndex].setBreakpointsArguments ?? []) {
+							const base = (arg.source.path || '').split('/').pop() || '';
+							if (base) { userPrograms.add(base); }
+						}
+						for (const oldArg of this.groups[oldIndex].setBreakpointsArguments ?? []) {
+							const base = (oldArg.source.path || '').split('/').pop() || '';
+							if (base) { userPrograms.add(base); }
+						}
+						// [ardb-kernel-hot-syscall] 内核组默认追踪热点 syscall 函数。
+						// 验证过：pipetest 运行期间内核侧活跃的异步协程就是
+						// syscall 处理链；整 crate 80 个断点太慢，精选 4 个即可。
+						const kernelCrates = enabled.filter(c => !userPrograms.has(c));
+						let chain = Promise.resolve('');
+						for (const crate of kernelCrates) {
+							chain = chain.then(() =>
+								this.session.sendCliCommandAndGetOutput?.(
+									`ardb-trace-user-crate ${crate}`) ?? Promise.resolve(''));
+						}
+						// [ardb-kernel-min-stop] 内核组统一装"最小停靠点"：
+						// 只装 handle_syscall 一个断点且只停一次。
+						// 手动勾 syscall 会装 80 符号 × 48 实例 = 3840 个断点，必然风暴。
+						chain = chain.then(() =>
+							this.session.sendCliCommandAndGetOutput?.(
+								'ardb-trace-syscall-hot') ?? Promise.resolve(''));
+						return chain.then((lastOut: string) => {
+							this.session.tsDiag?.(
+								`[ts-diag] kernel-group trace: crates=[${kernelCrates.join(',')}] hot -> ${String(lastOut).trim().slice(0, 140)}`);
+						});
 					}
 					const firstEnter = !this.session.getWhitelistInitializedGroups?.().has(newGroupName);
 					const dirty = this.session.isWhitelistDirty?.() ?? false;
