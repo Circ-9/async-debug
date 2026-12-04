@@ -149,6 +149,11 @@
         typeBadge.textContent = node.type === 'async' ? 'ASYNC' : 'SYNC';
         typeBadge.style.color = node.type === 'async' ? '#ff6b6b' : '#51cf66';
 
+        // [ardb-seen-coros-3] 已结束的协程：半透明 + 斜体 + 后缀
+        if (node.ended) {
+            div.classList.add('node-ended');
+        }
+
         // Kernel / User space badge
         const spaceBadge = document.createElement('span');
         spaceBadge.className = 'node-space';
@@ -372,9 +377,12 @@
         applyBtn.className = 'btn apply-btn';
         applyBtn.textContent = 'Apply Whitelist';
         applyBtn.addEventListener('click', () => {
+            // [ardb-apply-cardinality] 同时带上用户逐个 Trace 的函数，
+            // 否则 Apply 会把细粒度选择冲掉（勾整个 crate = 几十上百个断点）。
             vscode.postMessage({
                 command: 'updateWhitelistCrates',
-                enabledCrates: Array.from(enabledCrates)
+                enabledCrates: Array.from(enabledCrates),
+                functionSymbols: Array.from(traceRoots),
             });
         });
         container.appendChild(applyBtn);

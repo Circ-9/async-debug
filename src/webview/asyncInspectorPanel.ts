@@ -50,7 +50,9 @@ export class AsyncInspectorPanel {
                         await this.handleRefreshCandidates();
                         break;
                     case 'updateWhitelistCrates':
-                        await this.handleUpdateWhitelistCrates(message.enabledCrates);
+                        // [ardb-apply-cardinality]
+                        await this.handleUpdateWhitelistCrates(
+                            message.enabledCrates, message.functionSymbols);
                         break;
                 }
             },
@@ -160,6 +162,9 @@ export class AsyncInspectorPanel {
         if (snapshot) {
             this._lastSnapshot = snapshot;
             this.updateTreeFromSnapshot(snapshot);
+            // [ardb-ended-render] 已结束的协程单独成为进程组下的根节点。
+            // 内核异步函数生命周期极短，停住时已退出影子栈，只能靠这份列表显示。
+            this.mergeEndedCorosIntoTree(snapshot);
 
             this._panel.webview.postMessage({
                 command: 'updateTree',
@@ -271,10 +276,21 @@ export class AsyncInspectorPanel {
         }
     }
 
-    private async handleUpdateWhitelistCrates(enabledCrates: string[]): Promise<void> {
+    private async handleUpdateWhitelistCrates(
+        enabledCrates: string[],
+        functionSymbols?: string[],
+    ): Promise<void> {
         if (this._debugSession) {
-            await this._debugSession.customRequest('ardb-update-whitelist', { enabledCrates });
-            vscode.window.showInformationMessage(`Whitelist updated: ${enabledCrates.length} crate(s) enabled`);
+            // [ardb-apply-cardinality] functionSymbols 是用户逐个 Trace 的函数，
+            // 让 Python 侧在写完 crate 白名单后补装它们。
+            const resp: any = await this._debugSession.customRequest('ardb-update-whitelist', {
+                enabledCrates,
+                functionSymbols: functionSymbols ?? [],
+            });
+            const n = resp?.functionTraced ?? 0;
+            vscode.window.showInformationMessage(
+                `Whitelist updated: ${enabledCrates.length} crate(s)` +
+                (n ? `, ${n} function(s)` : ''));
         }
     }
 
@@ -378,6 +394,103 @@ export class AsyncInspectorPanel {
         this.mergePathIntoTree(root, snapshot.path, rootIndex + 1);
     }
 
+    /**
+     * [ardb-ended-render-2] 把 snapshot.ended_coros 里的协程并入树。
+     *
+     * 这些协程曾经被 poll 过，但停下时已经退出影子栈，不在 snapshot.path 上。
+     * 它们无法挂回原来的父链（父子关系已断），因此收进该 pid 的根节点列表：
+     * pid 已有根就复用第一个，没有就新建一个占位根承载。
+     *
+     * _treeRoots 的键是 root CID。占位根用负数键，避开真实 CID（恒为正）。
+     */
+    private mergeEndedCorosIntoTree(snapshot: SnapshotData): void {
+        const ended = (snapshot as any).ended_coros as Array<any> | undefined;
+        if (!Array.isArray(ended) || ended.length === 0) {
+            return;
+        }
+        // [ardb-ended-render-5] 判定依据只有一个：后端 ended_coros 是否含该 cid。
+        // 后端用影子栈（stack）判断"是否已结束"，而 snapshot.path 来自另一条
+        // 采集路径，两者可能不一致；不能拿 path 当"还活着"的证据。
+        const activeNodesByCid = new Map<number, TreeNode>();
+        const collectActive = (n: TreeNode) => {
+            if (n.cid !== null && n.cid !== undefined) {
+                activeNodesByCid.set(n.cid as number, n);
+            }
+            for (const c of n.children) collectActive(c);
+        };
+        for (const r of this._treeRoots.values()) collectActive(r);
+        // 每个 pid 挑一个承载根：优先已存在的同 pid 根，否则建占位根
+        const carrierByPid = new Map<number, TreeNode>();
+        for (const root of this._treeRoots.values()) {
+            const rpid = (root as any).pid;
+            if (rpid !== undefined && rpid !== null && !carrierByPid.has(rpid)) {
+                carrierByPid.set(rpid, root);
+            }
+        }
+        for (const rec of ended) {
+            const cid = rec?.cid;
+            if (cid === null || cid === undefined) {
+                continue;
+            }
+            // 已在活跃树里：只打 ended 标记，不重复插入
+            const existingNode = activeNodesByCid.get(cid);
+            if (existingNode !== undefined) {
+                (existingNode as any).ended = true;
+                continue;
+            }
+            const pid = (rec.pid !== undefined && rec.pid !== null) ? rec.pid : 0;
+            // [ardb-ended-render-3] 显式判空，避免 TS 把 carrier 收窄成 undefined
+            let carrier: TreeNode | undefined = carrierByPid.get(pid);
+            if (carrier === undefined) {
+                // 负数键：真实 root CID 恒为正，不会冲突
+                const placeholderKey = -100000 - pid;
+                const existing = this._treeRoots.get(placeholderKey);
+                if (existing !== undefined) {
+                    carrier = existing;
+                } else {
+                    const created: TreeNode = {
+                        type: 'sync',
+                        cid: null,
+                        func: (rec.process_name || (pid === 0 ? 'kernel' : `进程 #${pid}`)),
+                        addr: '',
+                        poll: 0,
+                        state: 0,
+                        space: rec.space || 'kernel',
+                        file: '',
+                        fullname: '',
+                        line: 0,
+                        pid,
+                        process_name: rec.process_name || '',
+                        children: [],
+                    };
+                    this._treeRoots.set(placeholderKey, created);
+                    carrier = created;
+                }
+                carrierByPid.set(pid, carrier);
+            }
+            const host: TreeNode = carrier;
+            if (host.children.some(c => c.cid === cid)) {
+                continue;
+            }
+            host.children.push({
+                type: rec.type || 'async',
+                cid,
+                func: rec.func || '',
+                addr: rec.addr || '',
+                poll: rec.poll ?? 0,
+                state: rec.state ?? 0,
+                space: rec.space || 'kernel',
+                ended: true,
+                file: rec.file || '',
+                fullname: rec.fullname || '',
+                line: rec.line ?? 0,
+                pid,
+                process_name: rec.process_name || '',
+                children: [],
+            } as any);
+        }
+    }
+
     private mergePathIntoTree(
         parent: TreeNode,
         path: Array<SnapshotData['path'][0]>,
@@ -399,6 +512,7 @@ export class AsyncInspectorPanel {
                         poll: node.poll,
                         state: node.state,
                         space: (node as any).space,
+                            ended: (node as any).ended === true, // [ardb-seen-coros-3]
                         file: node.file,
                         fullname: node.fullname,
                         line: node.line,
@@ -431,6 +545,7 @@ export class AsyncInspectorPanel {
                         poll: node.poll,
                         state: node.state,
                         space: (node as any).space,
+                            ended: (node as any).ended === true, // [ardb-seen-coros-3]
                         file: node.file,
                         fullname: node.fullname,
                         line: node.line,
@@ -517,6 +632,7 @@ interface TreeNode {
     poll: number;
     state: number | string;
     space?: 'kernel' | 'user' | 'unknown';
+    ended?: boolean; // [ardb-seen-coros-3] 曾经出现过、现已结束
     file?: string;
     fullname?: string;
     line?: number;
