@@ -182,10 +182,21 @@
         // a snapshot only contains the selected thread, so a set would be partial).
         const coreTag = (node.thread_id !== undefined && node.thread_id !== null)
             ? ` | #${node.thread_id}` : '';
+        // [ardb-task-ptr-frontend] 方案 §7.3：task 指针是协程的一等身份。
+        // 有 task_ptr 时先显示它，cid 退为辅助信息放在后面。
+        const taskTag = node.task_ptr ? `Task: ${node.task_ptr}` : '';
         if (node.type === 'async') {
-            meta.textContent = `CID: ${node.cid} | Poll: ${node.poll} | State: ${node.state}${coreTag}`;
+            const parts = [];
+            if (taskTag) { parts.push(taskTag); }
+            parts.push(`CID: ${node.cid}`);
+            parts.push(`Poll: ${node.poll}`);
+            parts.push(`State: ${node.state}`);
+            meta.textContent = parts.join(' | ') + coreTag;
         } else {
-            meta.textContent = `Addr: ${node.addr}${coreTag}`;
+            const parts = [];
+            if (taskTag) { parts.push(taskTag); }
+            parts.push(`Addr: ${node.addr}`);
+            meta.textContent = parts.join(' | ') + coreTag;
         }
         // [ardb-ui-v2] Source location stays as text info; no click-to-jump
         // (for async nodes info-line yields the function's definition line, not
@@ -215,6 +226,7 @@
             vscode.postMessage({
                 command: 'selectNode',
                 cid: node.cid,
+                task_ptr: node.task_ptr,
                 func: node.func,
                 addr: node.addr,
             });

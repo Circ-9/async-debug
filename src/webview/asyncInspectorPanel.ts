@@ -367,6 +367,7 @@ export class AsyncInspectorPanel {
             root = {
                 type: rootNode.type,
                 cid: rootNode.cid,
+                task_ptr: (rootNode as any).task_ptr,
                 func: rootNode.func,
                 addr: rootNode.addr,
                 poll: rootNode.poll,
@@ -475,6 +476,7 @@ export class AsyncInspectorPanel {
             host.children.push({
                 type: rec.type || 'async',
                 cid,
+                task_ptr: rec.task_ptr,
                 func: rec.func || '',
                 addr: rec.addr || '',
                 poll: rec.poll ?? 0,
@@ -507,6 +509,7 @@ export class AsyncInspectorPanel {
                     child = {
                         type: node.type,
                         cid: node.cid,
+                        task_ptr: (node as any).task_ptr,
                         func: node.func,
                         addr: node.addr,
                         poll: node.poll,
@@ -540,6 +543,7 @@ export class AsyncInspectorPanel {
                     child = {
                         type: node.type,
                         cid: null,
+                        task_ptr: (node as any).task_ptr,
                         func: node.func,
                         addr: node.addr,
                         poll: node.poll,
@@ -627,6 +631,8 @@ export class AsyncInspectorPanel {
 interface TreeNode {
     type: 'async' | 'sync';
     cid: number | null;
+    // [ardb-task-ptr-frontend] 方案 §7.3：task 指针是协程的一等身份，cid 退为辅助
+    task_ptr?: string;
     func: string;
     addr: string;
     poll: number;
