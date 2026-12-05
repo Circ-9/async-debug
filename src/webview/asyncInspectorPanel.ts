@@ -378,6 +378,7 @@ export class AsyncInspectorPanel {
                 line: rootNode.line,
                 // [ardb-proc-group]
                 pid: (rootNode as any).pid,
+                thread_id: (rootNode as any).thread_id,
                 process_name: (rootNode as any).process_name,
                 children: []
             };
@@ -389,6 +390,7 @@ export class AsyncInspectorPanel {
             root.space = (rootNode as any).space;
             // [ardb-proc-group]
             root.pid = (rootNode as any).pid;
+            root.thread_id = (rootNode as any).thread_id;
             root.process_name = (rootNode as any).process_name;
         }
 
@@ -462,6 +464,7 @@ export class AsyncInspectorPanel {
                         line: 0,
                         pid,
                         process_name: rec.process_name || '',
+                        thread_id: rec.thread_id,
                         children: [],
                     };
                     this._treeRoots.set(placeholderKey, created);
@@ -488,6 +491,7 @@ export class AsyncInspectorPanel {
                 line: rec.line ?? 0,
                 pid,
                 process_name: rec.process_name || '',
+                thread_id: rec.thread_id,
                 children: [],
             } as any);
         }
@@ -521,6 +525,7 @@ export class AsyncInspectorPanel {
                         line: node.line,
                         // [ardb-proc-group]
                         pid: (node as any).pid,
+                        thread_id: (node as any).thread_id,
                         process_name: (node as any).process_name,
                         children: [],
                     };
@@ -532,6 +537,7 @@ export class AsyncInspectorPanel {
                     child.space = (node as any).space;
                     // [ardb-proc-group]
                     child.pid = (node as any).pid;
+                    child.thread_id = (node as any).thread_id;
                     child.process_name = (node as any).process_name;
                 }
                 current = child;
@@ -555,6 +561,7 @@ export class AsyncInspectorPanel {
                         line: node.line,
                         // [ardb-proc-group]
                         pid: (node as any).pid,
+                        thread_id: (node as any).thread_id,
                         process_name: (node as any).process_name,
                         children: [],
                     };
@@ -645,5 +652,7 @@ interface TreeNode {
     // [ardb-proc-group] 进程归属，用于前端分组
     pid?: number;
     process_name?: string;
+    // [ardb-threadid-frontend] 方案 §5.2：只保留当前所在核（快照的 thread_id）
+    thread_id?: number;
     children: TreeNode[];
 }
