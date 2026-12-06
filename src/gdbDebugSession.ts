@@ -204,6 +204,9 @@ export class GDBDebugSession extends DebugSession {
     private lastK2uAt: number = 0;
     // [ardb-u2k-throttle]
     private lastU2kAt: number = 0;
+    // [ardb-u2k-in-kernel-throttle]
+    private _lastU2kInKernelFn: string = '';
+    private _lastU2kInKernelAt: number = 0;
 
     constructor(opts: GDBDebugSessionOptions) {
         super();
@@ -2086,14 +2089,10 @@ export class GDBDebugSession extends DebugSession {
             });
         }
         else if (action.type === DebuggerActions.high_level_switch_breakpoint_group_to_low_level) {
-            // [ardb-u2k-no-switch] 方案 Y：用户组常驻，进入内核态不切组。
-            // 内核 poll 断点通过 program="" 常驻，无需为"进入内核"再切一次。
-            // 只有当前还没有用户符号（即仍在 kernel 组）时才真正切组。
-            const _hasUserSymbols = (this.breakpointGroups as any)?.hasLoadedUserSymbols?.() ?? false;
-            // [ardb-u2k-revert] 跳过切组的尝试已验证会让树里丢失 USER 节点：
-            // 边界断点 trap_vector_base 在相邻指令上会连续判出 K→U 再 U→K，
-            // 一旦跳过切组，错误状态就得不到纠正。恢复"总是切组"的行为。
-            this.singleStepThreadId = undefined;
+            // [ardb-commit-cleanup] 进入内核态时总是切组。
+            // 曾尝试过"用户组常驻、进入内核不切组"，实测会让树里丢失 USER 节点
+            // （边界断点 trap_vector_base 在相邻指令上会连续判出 K→U 再 U→K，
+            // 跳过切组后错误状态得不到纠正），已回退。
             // 多核适配：过渡完成，解除单步序列的线程锁定
             this.singleStepThreadId = undefined;
             const highLevelName = this.breakpointGroups!.getCurrentBreakpointGroupName();
@@ -2161,12 +2160,22 @@ export class GDBDebugSession extends DebugSession {
                 // 下次停止时由 stopped 处理器自动恢复。
                 const fn = v[0].function;
                 if (fn && this.functionBorderNamesUtoK.some(name => fn.includes(name))) {
-                    console.log(`[ardb] U→K border hit in kernel state (fn="${fn}") — internal call, continuing silently`);
-                    if (this.recentStopBkptNo) {
-                        this.tsDiag(`[ts-diag] U→K-in-kernel: disable ${this.recentStopBkptNo} + continue`);
-                        this.miDebugger!.sendCliCommand(`disable ${this.recentStopBkptNo}`).catch(() => {});
-                        this.pendingReenableBps.push(this.recentStopBkptNo);
+                    // [ardb-u2k-in-kernel-throttle] 原实现用「临时禁用断点」防原地重入：
+                    // disable N → continue → 等下次停止时 enable N。但内核内部调用
+                    // trap_vector_base 可能连续发生数十上百次，中间没有正常停止，
+                    // 于是 U→K 边界断点长期处于禁用状态，真正的用户→内核转换就
+                    // 检测不到了（实测出现 193 次 disable，边界检测失效）。
+                    // 改用时间戳节流：不禁用断点，只限制日志与继续的频率。
+                    const _now = Date.now();
+                    const _sameFn = this._lastU2kInKernelFn === fn;
+                    if (_sameFn && this._lastU2kInKernelAt && _now - this._lastU2kInKernelAt < 200) {
+                        this.pendingBreakpointNode = undefined;
+                        this.miDebugger!.continue();
+                        return;
                     }
+                    this._lastU2kInKernelFn = fn;
+                    this._lastU2kInKernelAt = _now;
+                    this.tsDiag(`[ts-diag] U→K-in-kernel: throttled continue (fn=${fn})`);
                     this.pendingBreakpointNode = undefined;
                     this.miDebugger!.continue();
                     return;

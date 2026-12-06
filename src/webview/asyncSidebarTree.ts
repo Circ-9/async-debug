@@ -87,7 +87,10 @@ export class AsyncTreeDataProvider implements vscode.TreeDataProvider<AsyncPathI
             const loc = n.file ? path.basename(n.file) + ':' + (n.line || 0) : '';
             const kind = n.type === 'async' ? 'async' : 'sync';
             const space = n.space === 'user' ? 'USER' : (n.space === 'kernel' ? 'KERN' : '');
-            const detail = [kind, space, loc].filter(Boolean).join(' · ');
+            // [ardb-sidebar-core] 与编辑区面板一致，标注当前所在核
+            const core = (n.thread_id !== undefined && n.thread_id !== null)
+                ? `#${n.thread_id}` : '';
+            const detail = [kind, space, core, loc].filter(Boolean).join(' · ');
             out.push(new AsyncPathItem(
                 (i === lastIdx ? '● ' : '○ ') + name,
                 vscode.TreeItemCollapsibleState.None,

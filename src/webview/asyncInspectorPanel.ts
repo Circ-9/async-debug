@@ -423,8 +423,14 @@ export class AsyncInspectorPanel {
         };
         for (const r of this._treeRoots.values()) collectActive(r);
         // 每个 pid 挑一个承载根：优先已存在的同 pid 根，否则建占位根
+        // [ardb-placeholder-skip] 占位根只是承载已结束协程的容器，不能反过来
+        // 被当作该进程的活跃根（否则它会以「SYNC pipetest / Addr: 空」的形式
+        // 出现在树里）。建表时按 _placeholder 标记跳过。
         const carrierByPid = new Map<number, TreeNode>();
         for (const root of this._treeRoots.values()) {
+            if ((root as any)._placeholder === true) {
+                continue;
+            }
             const rpid = (root as any).pid;
             if (rpid !== undefined && rpid !== null && !carrierByPid.has(rpid)) {
                 carrierByPid.set(rpid, root);
@@ -454,6 +460,7 @@ export class AsyncInspectorPanel {
                     const created: TreeNode = {
                         type: 'sync',
                         cid: null,
+                        _placeholder: true,
                         func: (rec.process_name || (pid === 0 ? 'kernel' : `进程 #${pid}`)),
                         addr: '',
                         poll: 0,
@@ -654,5 +661,8 @@ interface TreeNode {
     process_name?: string;
     // [ardb-threadid-frontend] 方案 §5.2：只保留当前所在核（快照的 thread_id）
     thread_id?: number;
+    // [ardb-placeholder-skip-2] 承载已结束协程的占位根标记；这类节点不是真实协程，
+    // 不能被当作进程的活跃根，也不应渲染成节点。
+    _placeholder?: boolean;
     children: TreeNode[];
 }

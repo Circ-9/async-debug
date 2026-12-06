@@ -150,15 +150,12 @@ class BreakpointGroup {
 // Manages breakpoint caching, switching symbol files, and breakpoint group transitions.
 export class BreakpointGroups {
 
-	// [ardb-u2k-no-switch-2] 是否已经加载过用户程序的符号（即已进入用户组）。
-	// 方案 Y：用户组常驻，进入内核态不再切组，靠这个判断跳过切组动作。
-	hasLoadedUserSymbols(): boolean {
-		return this.loadedSymbolFiles.size > 0;
-	}
 	protected groups: BreakpointGroup[];
 	protected currentBreakpointGroupName: string;
 	protected nextBreakpointGroup: string;
 	protected readonly session: IBreakpointGroupsSession;
+	// [ardb-kernel-trace-once] 内核组断点是否已装过（断点常驻，无需重装）
+	protected _kernelTraced: boolean = false;
 	// Tracks symbol files already loaded into GDB via add-symbol-file.
 	// We never unload them so that breakpoints from all groups stay active simultaneously.
 	private loadedSymbolFiles: Set<string> = new Set();
@@ -376,7 +373,7 @@ export class BreakpointGroups {
 						: this.session.miDebugger.sendCliCommand(cmd).then(() => '').catch(() => '');
 				this.session.showInformationMessage(`[DIAG] restoring trace state for '${newGroupName}'...`);
 				return send(`ardb-restore-trace-state ${newGroupName}`).catch(() => '')
-				.then((restoreOut) => {
+				.then((restoreOut): any => {   // [ardb-then-any-fix] 该回调内部分支返回 string/Promise<string>/无值混用，显式放宽为 any
 					this.session.osProfiler?.markStep(profCtx, 'restore_state');
 					// 5.5 白名单重建四连只在「首次进入该用户组」或「用户在 UI 改过
 					//     enabled crates（dirty）」时执行；后续切回依赖 restore-trace-state
@@ -384,6 +381,16 @@ export class BreakpointGroups {
 					// 用户组探测器：符号常驻后 filesToAdd 仅首次非空，改用
 					// "该组是否配置了符号文件"判断是否用户组（内核组无文件）。
 					if (newSymbolFiles.length === 0) {
+						// [ardb-kernel-trace-once] 内核断点只在首次进入内核组时装一次。
+						// 原实现每次切到内核组都重新 trace 所有内核 crate，
+						// 实测切组 679 次 × 163 个断点 ≈ 11 万次操作，
+						// 直接导致每次停止要等很久。
+						// 断点装好后常驻（program="" 不受组切换影响），无需重装。
+						if (this._kernelTraced) {
+							// [ardb-kernel-trace-once-fix] 返回值类型需与后续 then 链一致（string）
+							this.session.tsDiag?.('[ts-diag] kernel-group trace: skipped (already traced)');
+							return Promise.resolve('skipped') as Promise<string>;
+						}
 						// [ardb-kernel-group-trace] 内核组没有符号文件，但仍需装
 						// poll 断点——否则切到内核组时 newBpCount=0，等于空切一趟。
 						// 对已启用的内核 crate 逐个 trace，装完后内核组也有断点。
@@ -415,9 +422,14 @@ export class BreakpointGroups {
 						chain = chain.then(() =>
 							this.session.sendCliCommandAndGetOutput?.(
 								'ardb-trace-syscall-hot') ?? Promise.resolve(''));
+						// [ardb-kernel-trace-void-fix] then 回调需返回 string，
+						// 否则整条链被推断成 Promise<void>，与上面的
+						// Promise.resolve('skipped') 分支类型冲突。
 						return chain.then((lastOut: string) => {
+							this._kernelTraced = true;
 							this.session.tsDiag?.(
-								`[ts-diag] kernel-group trace: crates=[${kernelCrates.join(',')}] hot -> ${String(lastOut).trim().slice(0, 140)}`);
+								`[ts-diag] kernel-group trace: DONE crates=[${kernelCrates.join(',')}] hot -> ${String(lastOut).trim().slice(0, 140)}`);
+							return String(lastOut ?? '');
 						});
 					}
 					const firstEnter = !this.session.getWhitelistInitializedGroups?.().has(newGroupName);
@@ -427,7 +439,7 @@ export class BreakpointGroups {
 					// 链条自愈，标记保持幂等。
 					const restoreOk = restoreOut.includes('[ARD] restored trace state');
 					if (!firstEnter && !dirty && restoreOk) {
-						return;
+						return '';
 					}
 					this.session.showInformationMessage(`[DIAG] whitelist rebuild (first=${firstEnter}, dirty=${dirty}, restoreOk=${restoreOk})...`);
 					return (async () => {
