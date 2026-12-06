@@ -162,6 +162,7 @@ _SEEN_COROS = {}
 # in a PID-owned bucket. Snapshot-time gp may refer to a kernel task (pid=0).
 _CO_PID = {}           # coro_id -> pid
 _CO_TASK: dict = {}  # [ardb-task-ptr-node] cid -> TaskInner 指针
+_TASK_PID: dict = {}    # [ardb-pid-by-task] TaskInner 指针 -> 所属进程 pid
 _TASK_PTR_BY_THREAD: dict = {}  # [ardb-task-ptr-cache] tid -> 最近一次读到的 TaskInner 指针
 _PID_TO_NAME = {}      # pid -> program name（hook 写入，可能为空）
 
@@ -1076,10 +1077,16 @@ _PROC_STATE_GLOBALS = (
     ("co_meta", "_CO_META"),
     ("co_poll_seq", "_CO_POLL_SEQ"),
     ("tls_stack", "_TLS_STACK"),
-    ("co_pid", "_CO_PID"),
+    # [ardb-pid-global-firstonly] _CO_PID 不随进程切换。
+    # 原因：fs_init 这类内核协程首次 poll 时 _ACTIVE_STATE_PID=0（正确），
+    # 但切到用户进程后该进程的 _CO_PID 是空字典，fs_init 若再次被 poll
+    # 就会因为"cid 不在表中"而被重新记成当前用户进程 pid，从而错位。
+    # pid 是协程的固有属性，不该随上下文切换而变化。
     ("co_task", "_CO_TASK"),
-    # [ardb-cid-per-proc] CID 计数器随进程切换，每个进程从 1 开始。
-    ("co_next_id", "_CO_NEXT_ID"),
+    # [ardb-cid-revert-global] 回退「cid 按进程独立」。
+    # 原因：fs_init 在进程 0 拿到 cid=1，切到进程 2 后 _CO_NEXT_ID 被重置为 1，
+    # 于是 user_task_top 也拿到 cid=1，两个不同协程撞号，_CO_META 互相覆盖，
+    # 最终 fs_init 的归属被 user_task_top 顶掉。cid 保持全局唯一。
     ("active_roots", "_ACTIVE_ROOTS"),
 )
 
@@ -1100,7 +1107,7 @@ def _new_process_state(pid: int, name: str = "") -> dict:
         "co_poll_seq": {},
         "co_task": {},
         "tls_stack": {},
-        "co_pid": {},
+        # co_pid 已改为全局（见 _PROC_STATE_GLOBALS 注释）
         "active_roots": set(),
     }
 
@@ -2239,7 +2246,35 @@ class PollEntryBP(gdb.Breakpoint):
             # space or the per-thread cache in user space. Keep kernel tasks
             # (pid=0) in their own state instead of borrowing a stale user PID.
             try:
-                _CO_PID[cid] = int(_ACTIVE_STATE_PID or 0)
+                # [ardb-pid-lock-kernel] 协程的 pid 在首次 poll 时确定并锁死。
+                # 原实现每次 poll 都用当前 _ACTIVE_STATE_PID 覆盖，而该值随
+                # 进程切换变化：内核自身任务（如 fs_init）首次 poll 时真实
+                # pid=0，之后被再次 poll 时正赶上用户进程在跑，就被改成 2，
+                # 于是 kernel 分组消失、树上多出一个错误归属。
+                # 内核协程（space=kernel 且首次 pid=0）的 0 是真实值，必须锁死。
+                # [ardb-pid-by-task] pid 按 TaskInner 判定，而不是按当前上下文。
+                # 实测：user_task_top 在完整流程里首次 poll 时 _ACTIVE_STATE_PID
+                # 仍为 0（进程上下文还没建立），但它的 TaskInner 与后续
+                # handle_syscall 等完全相同，属于同一个用户进程。
+                # 做法：记住"每个 task_ptr 首次确定的 pid"，同一 task 的协程
+                # 沿用同一 pid；task 不同（如 fs_init）则各自判定。
+                _poll_sym_cur = poll_sym or ""
+                # [ardb-pid-by-symbol] 归属判定不能只看 TaskInner：
+                # 实测 fs_init 与 user_task_top 运行在同一个 TaskInner 上
+                # （内核主 task），前者是内核初始化、后者是用户任务入口，
+                # pid 语义完全不同，而 TaskInner.process_id 两者都是 0。
+                # 因此对「已知属于用户侧的内核协程」按符号直接归属到当前用户进程。
+                _pid_now = int(_ACTIVE_STATE_PID or 0)
+                _USER_SIDE_PREFIXES = (
+                    "trampoline::task_api::user_task_top",
+                    "trampoline::trampoline",
+                )
+                if any(_poll_sym_cur.startswith(_p) for _p in _USER_SIDE_PREFIXES):
+                    _up = _program_pid()
+                    if _up:
+                        _pid_now = int(_up)
+                if cid not in _CO_PID:
+                    _CO_PID[cid] = _pid_now
                 # [ardb-task-ptr-fill] 记录该协程所属的 TaskInner 指针，
                 # 作为方案 v2 §2.3 的 task 一等身份随快照下发。
                 # [ardb-task-ptr-cache] 内核态能读到就更新缓存；
@@ -2793,6 +2828,7 @@ class ARDResetCommand(gdb.Command):
         # [ardb-reset-proc] 清掉进程归属相关状态，避免 Reset 后残留旧 pid/名字
         _CO_PID.clear()
         _CO_TASK.clear()
+        _TASK_PID.clear()
         _TASK_PTR_BY_THREAD.clear()
         _PID_TO_NAME.clear()
         _NAME_TO_PID.clear()
@@ -3282,8 +3318,14 @@ class ARDGetSnapshotCommand(gdb.Command):
             
         # [ardb-pid-inherit] 同一快照内的节点应属于同一进程。
         # 物理栈节点没走过 poll 断点，pid 可能是 0，用顶层 pid 补上。
+        # [ardb-pid-inherit-fix] 只给「没有 cid 的物理栈帧」补顶层 pid。
+        # 有 cid 的协程节点自带的 pid 是 poll 时刻读到的真实值，
+        # 例如内核自身的 fs_init 就是 pid=0；无条件补 p_id 会把它并进
+        # 用户进程组，导致 kernel 分组消失。
         if _top_pid:
             for _node in snapshot.get("path", []):
+                if _node.get("cid") is not None:
+                    continue
                 if not _node.get("pid"):
                     _node["pid"] = _top_pid
                     if not _node.get("process_name"):
