@@ -34,6 +34,11 @@ export class AsyncInspectorPanel {
                     case 'genWhitelist':
                         await this.handleGenWhitelist();
                         break;
+                    case 'exportSession':
+                        // [ardb-export-button] 面板按钮入口，与命令面板的
+                        // ARD: Export Session 走同一套导出逻辑
+                        await vscode.commands.executeCommand('ardb.exportSession');
+                        break;
                     case 'trace':
                         await this.handleTrace(message.symbol);
                         break;
@@ -604,6 +609,7 @@ export class AsyncInspectorPanel {
                     <div class="toolbar">
                         <button id="resetBtn" class="btn">Reset</button>
                         <button id="genWhitelistBtn" class="btn">Gen Whitelist</button>
+                        <button id="exportBtn" class="btn" title="Export the logical call chains of this session as JSON for AI consumption">Export JSON</button>
                     </div>
                     <div class="main-content">
                         <div class="tree-panel">

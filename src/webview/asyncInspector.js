@@ -39,6 +39,14 @@
             vscode.postMessage({ command: 'genWhitelist' });
         });
 
+        // [ardb-export-button-js] 导出本次会话的逻辑执行流为 JSON
+        const exportBtn = document.getElementById('exportBtn');
+        if (exportBtn) {
+            exportBtn.addEventListener('click', () => {
+                vscode.postMessage({ command: 'exportSession' });
+            });
+        }
+
         // [ardb-ui-v2] Snapshot button removed: snapshots refresh automatically on
         // every debug stop. Manual refresh stays available via the command palette
         // ("ARD: Refresh Snapshot").
