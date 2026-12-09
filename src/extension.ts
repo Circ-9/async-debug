@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { ARDDebugAdapterFactory } from './debugAdapter';
 import { AsyncInspectorPanel } from './webview/asyncInspectorPanel';
-import { AsyncTreeDataProvider } from './webview/asyncSidebarTree'; // [ardb-sidebar-tree]
+import { AsyncTreeDataProvider } from './webview/asyncSidebarTree';
 import { Border } from './breakpointGroups';
 
 let inspectorPanel: AsyncInspectorPanel | undefined;
@@ -72,6 +72,7 @@ export function activate(context: vscode.ExtensionContext) {
     });
     context.subscriptions.push(trackerDisposable);
 
+
     // Register command to open async inspector
     const openInspectorCommand = vscode.commands.registerCommand('ardb.openInspector', () => {
         if (!inspectorPanel) {
@@ -120,9 +121,28 @@ export function activate(context: vscode.ExtensionContext) {
                 path: target.fsPath,
             });
             if (resp?.ok) {
+                // [ardb-clipboard] 导出成功后把内容放进剪贴板。
+                // 面板与 AI 助手之间没有直连通道，最稳的桥是剪贴板：
+                // 用户切到 Chat 里 Ctrl+V 就能把整条链路贴进去，
+                // 不需要先去文件树里找那个 JSON。
+                // 大文件塞进剪贴板会让 Chat 输入框卡顿，所以设上限，
+                // 超限时仍保留文件，只提示用户引用文件。
+                let copied = false;
+                try {
+                    const raw = await vscode.workspace.fs.readFile(target);
+                    const text = Buffer.from(raw).toString('utf8');
+                    if (text.length <= 512 * 1024) {
+                        await vscode.env.clipboard.writeText(text);
+                        copied = true;
+                    }
+                } catch {
+                    // 复制失败不影响导出结果，忽略
+                }
+                const msg = copied
+                    ? `Session exported: ${target.fsPath} (${resp.snapshots ?? 0} snapshots) — copied to clipboard, paste into Chat`
+                    : `Session exported: ${target.fsPath} (${resp.snapshots ?? 0} snapshots)`;
                 const open = await vscode.window.showInformationMessage(
-                    `Session exported: ${target.fsPath} (${resp.snapshots ?? 0} snapshots)`,
-                    'Open', 'Reveal');
+                    msg, 'Open', 'Reveal');
                 if (open === 'Open') {
                     await vscode.window.showTextDocument(target);
                 } else if (open === 'Reveal') {

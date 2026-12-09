@@ -4,7 +4,7 @@
   "description": "Debug adapter for async Rust code with async inspector panel",
   "version": "0.1.0",
   "engines": {
-    "vscode": "^1.80.0"
+    "vscode": "^1.90.0"
   },
   "categories": [
     "Debuggers"
@@ -261,7 +261,7 @@
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
-    "@types/vscode": "^1.80.0",
+    "@types/vscode": "^1.146.0",
     "typescript": "^5.0.0"
   },
   "dependencies": {
